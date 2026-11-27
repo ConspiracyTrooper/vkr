@@ -12,11 +12,24 @@ from dotenv import load_dotenv
 from ..paths import ENV_FILE, LEGACY_DECODED, ROOT
 from .archive import market_at, prices_at, verify
 from .decode import build_reserves, decode_config, decode_pool, decode_tokens
-from .sources import PART_SIZE, START, TOKEN_INIT, block_scan, fetch, logs_at, sources
-from .state import account_states, asof, balance_changes, exposures, ledger, positions_at, value_positions
+from .sources import CoverageGap, ETL_VERSION, PART_SIZE, START, TOKEN_INIT, block_scan, fetch, logs_at, sources
+from .state import KEY, account_states, asof, balance_changes, exposures, ledger, positions_at, user_modes, value_positions
 
 OLD_PRICES  = LEGACY_DECODED / "oracle_prices.parquet"
 TABLE_NAMES = ("actions", "liquidations", "reserve_rates", "user_flags", "flash_loans")
+
+
+# При пустом списке значений декодер ABI не может вывести тип столбца.
+def type_empty_columns(frame):
+    types = {
+        "time": pl.Datetime,
+        **dict.fromkeys(("block_number", "log_index", "tx_index", "gas_used", "value", "rate_mode"), pl.Int64),
+        **dict.fromkeys(("receive_atoken", "use_atokens"), pl.Boolean),
+        **dict.fromkeys(("amount", "gas_price_gwei", "borrow_rate", "debt_to_cover", "collateral_seized",
+                         "liquidity_rate", "stable_borrow_rate", "variable_borrow_rate", "liquidity_index",
+                         "variable_borrow_index", "premium"), pl.Float64),
+    }
+    return frame.cast({col: types.get(col, pl.String) for col, dtype in frame.schema.items() if dtype == pl.Null})
 
 
 # Справочник активов строим по событиям листинга и инициализации токенов.
@@ -42,9 +55,12 @@ def decode(parts, reserves, work):
                 logs = logs_at(src[stream], start, end, blocks)
                 if logs.height != logs.select("block_number", "log_index").n_unique():
                     raise ValueError(f"Дубликаты в потоке {stream} в [{start}, {end})")
-                if logs.is_empty():
-                    continue
                 if stream == "pool":
+                    if "from" not in logs.columns:
+                        if not logs.is_empty():
+                            raise ValueError(f"Отсутствуют транзакции для логов пула в [{start}, {end})")
+                        logs = logs.with_columns(pl.lit(None, dtype=pl.Binary).alias(col)
+                                                 for col in ("from", "gas_used", "effective_gas_price"))
                     _, *decoded = decode_pool(decimals, logs)
                     tables.update(dict(zip(TABLE_NAMES, decoded, strict=True)))
                 if stream == "tokens":
@@ -58,7 +74,7 @@ def decode(parts, reserves, work):
             folder.mkdir()
             tables["blocks"] = blocks
             for name, table in tables.items():
-                table.write_parquet(folder / f"{name}.parquet")
+                type_empty_columns(table).write_parquet(folder / f"{name}.parquet")
             print(f"Декодированы блоки [{start}, {end})", flush=True)
 
 
@@ -69,7 +85,7 @@ def table_at(work, name):
 
 
 # Каждая строка роли ссылается на тот же log_index, исходные события и объёмы хранятся отдельно.
-def roles(actions, liq, flash):
+def roles(actions, liq, flash, flags):
     # Приводим разные поля адреса к общему ключу участника.
     def participant(frame, address, role, *, voluntary=True):
         return frame.select(
@@ -84,6 +100,8 @@ def roles(actions, liq, flash):
         participant(actions, "caller", {"Supply": "supplier", "Withdraw": "withdrawer",
                                         "Borrow": "borrower", "Repay": "repayer"}),
         participant(actions.filter(pl.col("position") != pl.col("caller")), "position", "position_owner", voluntary=False),
+        # Согласованная единица наблюдения — позиция, включая решения её управляющего.
+        participant(flags.filter(pl.col("event") == "UserEModeSet"), "position", "emode_user"),
         participant(liq.with_columns(pl.lit("LiquidationCall").alias("event")), "liquidator", "liquidator"),
         participant(liq.with_columns(pl.lit("LiquidationCall").alias("event")), "position", "liquidated", voluntary=False),
         participant(flash.with_columns(pl.lit("FlashLoan").alias("event")), "initiator", "flash_initiator"),
@@ -102,7 +120,7 @@ def deficit_changes(flags):
 
 
 # Наблюдаемые потоки для исторической проверки симуляции.
-def observed_flows(actions, liquidations, deficits, prices, reserves, window):
+def observed_flows(actions, liquidations, deficits, prices, reserves, window, args):
     sides = [
         actions.filter(window).select("block_number", "time", "event", "reserve", "amount", "amount_raw"),
         liquidations.filter(window).select("block_number", "time", pl.lit("LiquidationDebt").alias("event"),
@@ -121,15 +139,16 @@ def observed_flows(actions, liquidations, deficits, prices, reserves, window):
     flows = asof(flows, observed, "reserve", "_flow", on="block_number")
     return (flows.with_columns(
         pl.col("time").dt.date().alias("day_utc"),
+        period(pl.col("block_number"), args).alias("split"),
         (pl.col("amount") * pl.col("price_usd")).alias("usd"),
         (pl.col("block_number") - pl.col("price_block")).alias("price_lag_blocks"))
-        .group_by("day_utc", "reserve", "event").agg(
+        .group_by("day_utc", "split", "reserve", "event").agg(
             pl.len().alias("events"), pl.col("amount_raw").cast(pl.Int128).sum().alias("volume_raw"),
             pl.col("usd").sum().alias("volume_usd"), pl.col("usd").null_count().alias("unpriced_events"),
             pl.col("price_lag_blocks").max().alias("max_price_lag_blocks"))
         .with_columns(pl.when(pl.col("unpriced_events") == 0).then("volume_usd").alias("volume_usd"))
         .join(reserves.select(pl.col("asset").alias("reserve"), "symbol"), on="reserve", how="left")
-        .sort("day_utc", "reserve", "event"))
+        .sort("day_utc", "split", "reserve", "event"))
 
 
 # Границы периода вводятся явно, одним набором для решений и интервалов.
@@ -197,7 +216,7 @@ def build(args):
         window = pl.col("block_number").is_between(args.start, args.end, closed="left")
         try:
             _, _, boundary_sources = next(sources(args.end, args.end + 1))
-        except ValueError:
+        except CoverageGap:
             boundary_sources = parts[-1][2]
         boundary = block_scan(args.end, args.end + 1, boundary_sources).collect()
         if boundary.height != 1:
@@ -216,7 +235,7 @@ def build(args):
                 frame = frame.filter(window)
             frame.drop("gas_used", "gas_price_gwei", strict=False).sink_parquet(output / f"{name}.parquet")
 
-        role_table = roles(tables["actions"], tables["liquidations"], tables["flash_loans"])
+        role_table = roles(tables["actions"], tables["liquidations"], tables["flash_loans"], tables["user_flags"])
         first = pl.concat([role_table.select("user", "block_number"),
                            tables["balance_deltas"].select("user", "block_number")], how="vertical_relaxed")
         first = (first.group_by("user").agg(pl.col("block_number").min().alias("first_seen_block"))
@@ -242,30 +261,33 @@ def build(args):
         prices.write_parquet(output / "oracle_prices.parquet")
         deficits = deficit_changes(flags).drop("gas_used", "gas_price_gwei", strict=False)
         deficits.write_parquet(output / "deficits.parquet")
-        observed_flows(tables["actions"], tables["liquidations"], deficits, prices, reserves, window).write_parquet(
+        observed_flows(tables["actions"], tables["liquidations"], deficits, prices, reserves, window, args).write_parquet(
             output / "observed_flows_daily.parquet")
 
         # Инициализацию строим на предыдущем блоке начала окна и каждого заданного периода.
         starts      = [b for b in (args.start, args.validation_from, args.test_from) if b is not None]
-        checkpoints = sorted({max(START, b - 1) for b in starts} | set(args.checkpoint))
+        checkpoints = sorted({b - 1 for b in starts} | set(args.checkpoint))
         for block in checkpoints:
             active = (changes.filter(pl.col("block_number") <= block).group_by("user", "token")
                       .agg(pl.col("scaled").sort_by("block_number").last()).filter(pl.col("scaled") > 0))
             query = active.select("user").unique().with_columns(pl.lit(block, dtype=pl.Int64).alias("state_block"))
+            query = user_modes(query, flags)
             detail = value_positions(positions_at(query, changes), blocks, reserves, rates, flags, config, prices)
             detail.write_parquet(output / f"checkpoint_{block}_positions.parquet")
             account_states(query, detail).write_parquet(output / f"checkpoint_{block}_accounts.parquet")
 
         # Считаем признаки для адреса в предыдущем блоке один раз, даже если там несколько транзакций.
-        query = decisions.select("user", "state_block").unique().collect()
+        query = user_modes(decisions.select("user", "state_block").unique().collect(), flags)
         state = output / "decision_states"
         state.mkdir()
-        for i, part in enumerate(query.sort("state_block").iter_slices(100_000)):
+        # Даже у пустого окна есть один читаемый файл состояний с обычной схемой.
+        parts_to_value = query.sort("state_block").iter_slices(100_000) if query.height else [query]
+        for i, part in enumerate(parts_to_value):
             detail = value_positions(positions_at(part, changes), blocks, reserves, rates, flags, config, prices)
             account_states(part, detail).write_parquet(state / f"{i:04d}.parquet")
 
         manifest = {
-            "chain_id": 1, "history_start": START, "start": args.start, "end_exclusive": args.end,
+            "etl_version": ETL_VERSION, "chain_id": 1, "history_start": START, "start": args.start, "end_exclusive": args.end,
             "state_for_event": "end of block B-1", "checkpoint_blocks": checkpoints,
             "validation_from": args.validation_from, "test_from": args.test_from,
             "sources": [{"start": lo, "end": hi, "pool": manifest_path(src["pool"])} for lo, hi, src in parts],
@@ -294,14 +316,15 @@ def verify_checkpoint(args):
     detail = detail.join(rows.select("user"), on="user", how="semi")
     if rows.is_empty():
         raise ValueError("В срезе нет подходящих адресов")
-    exact   = prices_at([args.block]).select(pl.col("asset").alias("reserve"), "price_usd")
-    detail  = detail.drop("price_usd", "price_block", "price_lag_blocks", "usd").join(exact, on="reserve", how="left")
-    detail  = detail.with_columns(
-        pl.lit(args.block, dtype=pl.Int64).alias("price_block"),
-        pl.lit(0, dtype=pl.Int64).alias("price_lag_blocks"),
-        (pl.col("balance") * pl.col("price_usd")).alias("usd"),
-    )
-    accounts = account_states(rows.select("user", "state_block"), detail)
+    # В старых срезах отсутствуют целые стоимости. Переоцениваем исходные scaled-балансы тем же путём, что и build.
+    flags    = pl.read_parquet(base / "user_flags.parquet")
+    query    = user_modes(rows.select("user", "state_block"), flags)
+    blocks   = detail.select(pl.col("state_block").alias("block_number"), pl.col("state_time").alias("time")).unique()
+    holdings = detail.select(*KEY, "state_block", "scaled").join(query, on=["user", "state_block"])
+    detail   = value_positions(holdings, blocks, pl.read_parquet(base / "reserves.parquet"),
+                               pl.read_parquet(base / "reserve_rates.parquet"), flags,
+                               pl.read_parquet(base / "config_events.parquet"), prices_at([args.block]))
+    accounts = account_states(query, detail)
     known = (pl.scan_parquet(base / "balance_changes.parquet")
              .filter((pl.col("block_number") <= args.block) & pl.col("user").is_in(rows["user"].to_list()))
              .group_by("user", "token", "reserve", "token_kind")

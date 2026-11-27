@@ -13,6 +13,9 @@ GHO     = "0x40d16fc0246ad3160ccc09b8d0d3a2cd28ae6c2f"
 # Блоки обновлений контрактов Core. См. AIP 353 и логи конфигуратора 2025-07-03 / 2025-08-07.
 V34 = 22_839_362
 V35 = 23_088_584
+V36 = 24_247_927
+USD_UNIT = 10 ** 8
+WAD      = 10 ** 18
 
 
 # Округление RayMath к ближайшей целой единице, с сохранением знака изменения.
@@ -114,6 +117,49 @@ def asof(left, right, keys, name, *, on="state_block"):
                                   on=on, by=keys, check_sortedness=False, suffix=name)
 
 
+# Последний режим кошелька сохраняется и после закрытия всех позиций.
+def user_modes(queries, flags):
+    modes = flags.filter(pl.col("event") == "UserEModeSet").select(
+        pl.col("block_number").alias("state_block"), "log_index", pl.col("position").alias("user"),
+        pl.col("value").cast(pl.Int64).alias("emode"))
+    return asof(queries, modes, "user", "_mode").drop("log_index").with_columns(pl.col("emode").fill_null(0))
+
+
+# Умножение в единицах ray с округлением половины вверх.
+def ray_mul(left, right):
+    return (left * right + RAY // 2) // RAY
+
+
+# Доначисляем индекс на конец блока и округляем баланс в минимальных единицах токена.
+def token_units(scaled, kind, block, seconds, index_raw, rate_raw):
+    if seconds is None or index_raw is None or rate_raw is None:
+        return None
+    rate   = int(rate_raw)
+    growth = rate * seconds // YEAR
+    if kind != "a" and seconds:
+        if block < V34:
+            square = ray_mul(rate, rate) // YEAR ** 2
+            cube   = ray_mul(square, rate) // YEAR
+            growth += seconds * (seconds - 1) * square // 2
+            growth += seconds * (seconds - 1) * max(0, seconds - 2) * cube // 6
+        else:
+            growth += ray_mul(growth, growth // 2 + ray_mul(growth, growth // 6))
+    index = ray_mul(int(index_raw), RAY + growth)
+    bias  = RAY // 2 if block < V35 else (0 if kind == "a" else RAY - 1)
+    return (scaled * index + bias) // RAY
+
+
+# Порог, долг и залог передаются целыми числами в единицах оракула. Результат хранится в wad.
+def health_wad(block, collateral, debt, weighted):
+    if not debt or collateral is None or weighted is None:
+        return None
+    if block < V35:
+        average  = weighted // collateral if collateral else 0
+        adjusted = (collateral * average + 5_000) // 10_000
+        return str((adjusted * WAD + debt // 2) // debt)
+    return str(((weighted * WAD + debt // 2) // debt) // 10_000)
+
+
 # Точные границы для истории, приблизительная денежная оценка только по уже известным ценам.
 def value_positions(detail, blocks, reserves, rates, flags, config, prices):
     detail = detail.join(reserves.select(pl.col("asset").alias("reserve"), "decimals", "symbol"),
@@ -122,35 +168,38 @@ def value_positions(detail, blocks, reserves, rates, flags, config, prices):
                          on="state_block", how="left", validate="m:1")
     rates = rates.select(pl.col("block_number").alias("state_block"), "reserve", "log_index",
                          pl.col("time").alias("rate_time"), "liquidity_index", "variable_borrow_index",
-                         "liquidity_rate", "variable_borrow_rate")
+                         "liquidity_rate", "variable_borrow_rate", "liquidity_index_raw", "variable_borrow_index_raw",
+                         "liquidity_rate_raw", "variable_borrow_rate_raw")
     detail = asof(detail, rates, "reserve", "_rate").drop("log_index")
     dt = (pl.col("state_time") - pl.col("rate_time")).dt.total_seconds()
-    r  = pl.col("variable_borrow_rate") / YEAR
-    # Доначисляем проценты к границе снимка по формуле третьего порядка.
-    borrow = 1 + dt * r + dt * (dt - 1) / 2 * r.pow(2) + dt * (dt - 1) * (dt - 2) / 6 * r.pow(3)
-    index  = (pl.when(pl.col("token_kind") == "a")
-              .then(pl.col("liquidity_index") * (1 + dt * pl.col("liquidity_rate") / YEAR))
-              .otherwise(pl.col("variable_borrow_index") * borrow))
     observed = prices.select(pl.col("asset").alias("reserve"), pl.col("block_number").alias("state_block"),
                              pl.col("block_number").alias("price_block"), "price_usd")
-    detail = asof(detail, observed, "reserve", "_price").with_columns(
+    detail = asof(detail, observed, "reserve", "_price")
+    supply = pl.col("token_kind") == "a"
+    inputs = detail.select("scaled", "token_kind", "state_block", dt.alias("seconds"),
+                           pl.when(supply).then("liquidity_index_raw").otherwise("variable_borrow_index_raw"),
+                           pl.when(supply).then("liquidity_rate_raw").otherwise("variable_borrow_rate_raw"))
+    units  = pl.Series("balance_raw", [token_units(*r) for r in inputs.iter_rows()], dtype=INT_RAW)
+    scale  = pl.lit(10, dtype=INT_RAW).pow(pl.col("decimals"))
+    detail = detail.with_columns(units,
         (pl.col("state_block") - pl.col("price_block")).alias("price_lag_blocks"),
-        (pl.col("scaled").cast(pl.Float64) * index / pl.lit(10.0).pow(pl.col("decimals"))).alias("balance"),
-    ).with_columns((pl.col("balance") * pl.col("price_usd")).alias("usd"))
+    ).with_columns((pl.col("balance_raw") / scale).alias("balance"))
+    # С v3.5 протокол округляет стоимость долга вверх, стоимость залога округляет вниз.
+    price = (pl.col("price_usd") * USD_UNIT).round().cast(INT_RAW)
+    bias  = pl.when(~supply & (pl.col("state_block") >= V35)).then(scale - 1).otherwise(0)
+    detail = detail.with_columns(((pl.col("balance_raw") * price + bias) // scale).alias("usd_base"))
+    detail = detail.with_columns((pl.col("usd_base") / USD_UNIT).alias("usd"))
 
     # Исторические флаги залога и eMode привязываем к той же границе, что и баланс.
     collateral = flags.filter(pl.col("event").is_in(["CollateralEnabled", "CollateralDisabled"])).select(
         pl.col("block_number").alias("state_block"), "log_index", "reserve", pl.col("position").alias("user"),
         (pl.col("event") == "CollateralEnabled").alias("is_collateral"))
-    emode = flags.filter(pl.col("event") == "UserEModeSet").select(
-        pl.col("block_number").alias("state_block"), "log_index", pl.col("position").alias("user"),
-        pl.col("value").cast(pl.Int64).alias("emode"))
-    detail = asof(detail, collateral, ["user", "reserve"], "_collateral").drop("log_index")
-    detail = asof(detail, emode, "user", "_emode").drop("log_index").with_columns(
-        pl.col("emode").fill_null(0), pl.col("is_collateral").fill_null(False))
-    lt = config.filter(pl.col("event") == "CollateralConfigurationChanged").select(
+    detail = asof(detail, collateral, ["user", "reserve"], "_collateral").drop("log_index").with_columns(
+        pl.col("is_collateral").fill_null(False))
+    lt = config.filter(pl.col("event").is_in(["ReserveInitialized", "CollateralConfigurationChanged"])).select(
         pl.col("block_number").alias("state_block"), "log_index", pl.col("subject").alias("reserve"),
-        (pl.col("w1").cast(pl.Float64) / 10_000).alias("lt"))
+        (pl.when(pl.col("event") == "ReserveInitialized").then(0)
+         .otherwise(pl.col("w1").cast(pl.Float64)) / 10_000).alias("lt"))
     cats = config.filter(pl.col("event").is_in(["EModeCategoryAdded", "EModeCategoryDataSet"])).select(
         pl.col("block_number").alias("state_block"), "log_index",
         pl.col("subject").str.slice(-2).str.to_integer(base=16).alias("emode"),
@@ -183,28 +232,37 @@ def positions_at(queries, changes):
 # Пропуск цены или параметра риска остаётся null. Нулевые позиции известны из журнала.
 def account_states(queries, details):
     deposited  = (pl.col("token_kind") == "a") & (pl.col("scaled") > 0)
-    collateral = deposited & pl.col("is_collateral")
+    # До v3.6 нулевой базовый порог исключает резерв даже при установленном пользовательском флаге.
+    collateral = deposited & pl.col("is_collateral") & ((pl.col("state_block") >= V36) | (pl.col("lt") != 0).fill_null(True))
     debt       = (pl.col("token_kind") == "variable_debt") & (pl.col("scaled") > 0)
     amounts    = details.group_by("user", "state_block").agg(
         pl.col("usd").filter(deposited).sum().alias("supply_usd"),
         pl.col("usd").filter(collateral).sum().alias("collateral_usd"),
         pl.col("usd").filter(debt).sum().alias("debt_usd"),
-        (pl.col("usd") * pl.col("liquidation_threshold")).filter(collateral).sum().alias("weighted_collateral_usd"),
+        pl.col("usd_base").filter(collateral).sum().alias("collateral_base"),
+        pl.col("usd_base").filter(debt).sum().alias("debt_base"),
+        (pl.col("usd_base") * (pl.col("liquidation_threshold") * 10_000).round().cast(INT_RAW))
+        .filter(collateral).sum().alias("weighted_base_bps"),
         (deposited & pl.col("usd").is_null()).sum().alias("missing_supply"),
         (collateral & pl.col("usd").is_null()).sum().alias("missing_collateral"),
         (debt & pl.col("usd").is_null()).sum().alias("missing_debt"),
         (collateral & pl.col("liquidation_threshold").is_null()).sum().alias("missing_threshold"),
         (pl.col("scaled") < 0).sum().alias("negative_balances"),
-        pl.col("emode").first().alias("emode"),
         pl.col("price_lag_blocks").max().alias("max_price_lag_blocks"),
     )
-    return queries.join(amounts, on=["user", "state_block"], how="left").with_columns(
+    accounts = queries.join(amounts, on=["user", "state_block"], how="left").with_columns(
         pl.exclude("user", "state_block", "max_price_lag_blocks").fill_null(0),
     ).with_columns(
         pl.when(pl.col("missing_supply") == 0).then("supply_usd").alias("supply_usd"),
         pl.when(pl.col("missing_collateral") == 0).then("collateral_usd").alias("collateral_usd"),
         pl.when(pl.col("missing_debt") == 0).then("debt_usd").alias("debt_usd"),
         pl.when((pl.col("missing_threshold") + pl.col("missing_collateral")) == 0)
-        .then("weighted_collateral_usd").alias("weighted_collateral_usd"),
-    ).with_columns(pl.when(pl.col("debt_usd") > 0)
-                   .then(pl.col("weighted_collateral_usd") / pl.col("debt_usd")).alias("health_factor"))
+        .then("weighted_base_bps").alias("weighted_base_bps"),
+        pl.when(pl.col("missing_debt") == 0).then("debt_base").alias("debt_base"),
+    )
+    inputs = accounts.select("state_block", "collateral_base", "debt_base", "weighted_base_bps")
+    exact  = pl.Series("health_factor_wad", [health_wad(*row) for row in inputs.iter_rows()], dtype=pl.String)
+    return accounts.with_columns(exact).with_columns(
+        (pl.col("weighted_base_bps") / (USD_UNIT * 10_000)).alias("weighted_collateral_usd"),
+        (pl.col("health_factor_wad").cast(pl.Float64) / WAD).alias("health_factor"),
+    ).drop("collateral_base", "debt_base", "weighted_base_bps")

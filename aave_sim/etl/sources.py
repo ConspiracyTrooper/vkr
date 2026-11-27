@@ -2,6 +2,7 @@
 
 import json
 import os
+import tomllib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -10,7 +11,7 @@ import polars as pl
 from dotenv import load_dotenv
 from hypersync import BlockField, LogField, TransactionField
 
-from ..paths import ENV_FILE, RAW
+from ..paths import ENV_FILE, RAW, ROOT
 from .decode import addr, topic
 
 HYPERSYNC_URL = "https://eth.hypersync.xyz"
@@ -32,11 +33,42 @@ LEGACY     = {
     "tokens": RAW / "tokens",
     "blocks": RAW / "blocks",
 }
+LOG_STREAMS = ("pool", "config", "tokens")
+
+# Версия сборщика совпадает с версией проекта в зафиксированной ревизии.
+with (ROOT / "pyproject.toml").open("rb") as project_file:
+    ETL_VERSION = tomllib.load(project_file)["project"]["version"]
+
+
+# Отсутствие следующего диапазона допускает чтение сохранённого граничного заголовка.
+class CoverageGap(ValueError):
+    pass
+
+
+# Число строк читается из метаданных Parquet без распаковки логов.
+def parquet_rows(path):
+    if not path.is_file():
+        raise FileNotFoundError(f"Отсутствует обязательный файл выгрузки: {path}")
+    return pl.scan_parquet(path).select(pl.len()).collect().item()
+
+
+# Старые манифесты требуют наличия потребляемых потоков, новые также фиксируют их размеры.
+def verify_part(directory, meta):
+    expected = meta.get("log_rows")
+    if "etl_version" in meta and not isinstance(expected, dict):
+        raise ValueError(f"В манифесте {directory} отсутствуют счётчики потоков")
+    streams  = LOG_STREAMS if expected is None else (*LOG_STREAMS, "provider")
+    for stream in streams:
+        count = parquet_rows(directory / stream / "logs.parquet")
+        if expected is not None and count != expected.get(stream):
+            raise ValueError(f"Неверное число логов {stream} в {directory}: {count}, ожидалось {expected.get(stream)}")
 
 
 # Индексируем только полностью записанные диапазоны.
 def api_parts():
     for file in sorted(API.glob("*/manifest.json")):
+        if file.parent.name.startswith("."):
+            continue
         meta = json.loads(file.read_text())
         yield meta["start"], meta["end"], file.parent
 
@@ -50,13 +82,14 @@ def sources(start, end):
             continue
         if lo > cursor:
             if min(lo, end) > LEGACY_END:
-                raise ValueError(f"Разрыв входных диапазонов после блока {cursor - 1}")
+                raise CoverageGap(f"Разрыв входных диапазонов после блока {cursor - 1}")
             yield cursor, min(lo, end), LEGACY
+        verify_part(directory, json.loads((directory / "manifest.json").read_text()))
         yield max(lo, cursor), min(hi, end), {k: directory / k for k in LEGACY}
         cursor = min(hi, end)
     if cursor < end:
         if end > LEGACY_END:
-            raise ValueError(f"Нет непрерывного сырья для [{cursor}, {end}). Сначала выполни fetch.")
+            raise CoverageGap(f"Нет непрерывного сырья для [{cursor}, {end}). Сначала выполни fetch.")
         yield cursor, end, LEGACY
 
 
@@ -88,8 +121,9 @@ def block_scan(start, end, directories):
 def logs_at(source, start, end, blocks=None, signature=None):
     path = source / "logs.parquet"
     schema = empty_logs()
-    logs = (range_frame(path, "block_number", start, end).select(schema.columns)
-            if path.exists() else schema.lazy())
+    if not path.is_file():
+        raise FileNotFoundError(f"Отсутствует обязательный файл логов: {path}")
+    logs = range_frame(path, "block_number", start, end).select(schema.columns)
     if signature is not None:
         logs = logs.filter(pl.col("topic0") == signature)
     if blocks is not None:
@@ -114,6 +148,10 @@ def tracked_tokens(config):
 # Сохраняем блоки и транзакции вместе с логами.
 async def collect(client, directory, start, end, addresses, *, blocks=False, tx=False):
     directory.mkdir()
+    # До первого листинга у потока токенов пустой список отслеживаемых адресов.
+    if not addresses and not blocks:
+        empty_logs().write_parquet(directory / "logs.parquet")
+        return
     query = hypersync.Query(
         from_block=start, to_block=end, include_all_blocks=blocks,
         logs=[hypersync.LogSelection(address=addresses)] if addresses else None,
@@ -127,12 +165,16 @@ async def collect(client, directory, start, end, addresses, *, blocks=False, tx=
         ),
     )
     await client.collect_parquet(str(directory), query, hypersync.StreamConfig())
+    # HyperSync может не создать файл для успешно завершённого пустого потока.
+    if not blocks and not (directory / "logs.parquet").exists():
+        empty_logs().write_parquet(directory / "logs.parquet")
 
 
 # Публикуем диапазон атомарно после проверки сплошного покрытия блоков.
 async def fetch(start, end):
     for lo, hi, path in api_parts():
         if (lo, hi) == (start, end):
+            verify_part(path, json.loads((path / "manifest.json").read_text()))
             return path
         if start < hi and lo < end:
             raise ValueError(f"Диапазон пересекается с уже сохранённым [{lo}, {hi})")
@@ -163,8 +205,9 @@ async def fetch(start, end):
         if blocks.height != end - start + 1 or blocks["block_number"].n_unique() != blocks.height:
             raise ValueError(f"HyperSync вернул неполный диапазон [{start}, {end})")
         (work / "manifest.json").write_text(json.dumps({
-            "chain_id": 1, "start": start, "end": end, "pool": AAVE_V3_POOL,
+            "etl_version": ETL_VERSION, "chain_id": 1, "start": start, "end": end, "pool": AAVE_V3_POOL,
             "source": HYPERSYNC_URL, "tokens": tokens, "oracles": sorted(oracles),
+            "log_rows": {name: parquet_rows(work / name / "logs.parquet") for name in (*LOG_STREAMS, "provider")},
         }, indent=2))
         destination = API / f"{start}_{end}"
         work.rename(destination)

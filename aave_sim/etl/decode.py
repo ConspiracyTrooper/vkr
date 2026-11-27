@@ -63,7 +63,10 @@ def build_reserves(cfg, init):
             "rate_strategy": addr(d[64:96]),
             "init_block":    r["block_number"],
         })
-    reserves = pl.DataFrame(rows)
+    reserves = pl.DataFrame(rows, schema={
+        **dict.fromkeys(("asset", "a_token", "stable_debt", "variable_debt", "rate_strategy"), pl.String),
+        "init_block": pl.Int64,
+    })
 
     # Децималы и символ берём из события Initialized у aToken: decimals — 3-е слово data, symbol — строка по смещению из 5-го слова
     meta = {}
