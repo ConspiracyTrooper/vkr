@@ -1,0 +1,171 @@
+"""Источники Aave v3 Core для воспроизводимой выгрузки и локальной обработки."""
+
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import hypersync
+import polars as pl
+from dotenv import load_dotenv
+from hypersync import BlockField, LogField, TransactionField
+
+from ..paths import ENV_FILE, RAW
+from .decode import addr, topic
+
+HYPERSYNC_URL = "https://eth.hypersync.xyz"
+AAVE_V3_POOL  = "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"
+START      = 16_291_000
+LEGACY_END = 26_371_184
+PART_SIZE  = 100_000
+PROVIDER   = "0x2f39d218133afab8f2b819b1066c7e434ad94e9e"
+CONFIG     = "0x64b761d848206f447fe2dd461b0c635ec39ebb27"
+ORACLE     = "0x54586be62e3c3580375ae3723c145253060ca0c2"
+ZERO       = "0x" + "0" * 40
+RESERVE    = topic("ReserveInitialized(address,address,address,address,address)")
+TOKEN_INIT = topic("Initialized(address,address,address,address,uint8,string,string,bytes)")
+NEW_ORACLE = topic("PriceOracleUpdated(address,address)")
+API        = RAW / "hypersync"
+LEGACY     = {
+    "pool": RAW / "2023-01-01_2026-11-09",
+    "config": RAW / "config_oracle",
+    "tokens": RAW / "tokens",
+    "blocks": RAW / "blocks",
+}
+
+
+# Индексируем только полностью записанные диапазоны.
+def api_parts():
+    for file in sorted(API.glob("*/manifest.json")):
+        meta = json.loads(file.read_text())
+        yield meta["start"], meta["end"], file.parent
+
+
+# API имеет приоритет над локальной копией в пределах принятого диапазона.
+def sources(start, end):
+    parts  = list(api_parts())
+    cursor = start
+    for lo, hi, directory in sorted(parts):
+        if hi <= cursor or lo >= end:
+            continue
+        if lo > cursor:
+            if min(lo, end) > LEGACY_END:
+                raise ValueError(f"Разрыв входных диапазонов после блока {cursor - 1}")
+            yield cursor, min(lo, end), LEGACY
+        yield max(lo, cursor), min(hi, end), {k: directory / k for k in LEGACY}
+        cursor = min(hi, end)
+    if cursor < end:
+        if end > LEGACY_END:
+            raise ValueError(f"Нет непрерывного сырья для [{cursor}, {end}). Сначала выполни fetch.")
+        yield cursor, end, LEGACY
+
+
+# Сохраняем схему пустых логов из прежней выгрузки или из спецификации HyperSync.
+def empty_logs():
+    return pl.DataFrame(schema={
+        "block_number": pl.UInt64, "log_index": pl.UInt64, "transaction_index": pl.UInt64,
+        **dict.fromkeys(("transaction_hash", "block_hash", "address", "data",
+                         "topic0", "topic1", "topic2", "topic3"), pl.Binary),
+    })
+
+
+# Читаем ограниченный диапазон с pushdown до загрузки Parquet в память.
+def range_frame(path, key, start, end):
+    return pl.scan_parquet(path).filter(pl.col(key).is_between(start, end, closed="left"))
+
+
+# Блоки полные, включая блоки без событий Aave.
+def block_scan(start, end, directories):
+    path = directories["blocks"] / "blocks.parquet"
+    return range_frame(path, "number", start, end).select(
+        pl.col("number").cast(pl.Int64).alias("block_number"),
+        pl.from_epoch(pl.col("timestamp").bin.encode("hex").str.to_integer(base=16)).alias("time"),
+        pl.col("base_fee_per_gas").bin.encode("hex").str.to_integer(base=16).alias("base_fee_wei"),
+    )
+
+
+# Контекст транзакции берём только для логов, где он используется декодером.
+def logs_at(source, start, end, blocks=None, signature=None):
+    path = source / "logs.parquet"
+    schema = empty_logs()
+    logs = (range_frame(path, "block_number", start, end).select(schema.columns)
+            if path.exists() else schema.lazy())
+    if signature is not None:
+        logs = logs.filter(pl.col("topic0") == signature)
+    if blocks is not None:
+        logs = logs.join(blocks.select(pl.col("block_number").cast(pl.UInt64), "time").lazy(), on="block_number")
+        tx_path = source / "transactions.parquet"
+        if tx_path.exists():
+            txs = range_frame(tx_path, "block_number", start, end).select(
+                "hash", "from", "gas_used", "effective_gas_price")
+            logs = logs.join(txs, left_on="transaction_hash", right_on="hash", how="left", validate="m:1")
+    return logs.collect().sort("block_number", "log_index")
+
+
+# Новый резерв обнаруживаем по логам официального конфигуратора, без ручного списка токенов.
+def tracked_tokens(config):
+    tokens = set()
+    for row in config.filter(pl.col("topic0") == RESERVE).iter_rows(named=True):
+        data = row["data"]
+        tokens.update((addr(row["topic2"]), addr(data[:32]), addr(data[32:64])))
+    return sorted(tokens - {ZERO, None})
+
+
+# Сохраняем блоки и транзакции вместе с логами.
+async def collect(client, directory, start, end, addresses, *, blocks=False, tx=False):
+    directory.mkdir()
+    query = hypersync.Query(
+        from_block=start, to_block=end, include_all_blocks=blocks,
+        logs=[hypersync.LogSelection(address=addresses)] if addresses else None,
+        join_mode=hypersync.JoinMode.DEFAULT,
+        field_selection=hypersync.FieldSelection(
+            block=[BlockField.NUMBER, BlockField.TIMESTAMP, BlockField.BASE_FEE_PER_GAS] if blocks else [],
+            log=[f.value for f in LogField if f != LogField.REMOVED] if addresses else [],
+            transaction=[TransactionField.HASH, TransactionField.BLOCK_NUMBER, TransactionField.FROM,
+                         TransactionField.TO, TransactionField.GAS_USED,
+                         TransactionField.EFFECTIVE_GAS_PRICE, TransactionField.STATUS] if tx else [],
+        ),
+    )
+    await client.collect_parquet(str(directory), query, hypersync.StreamConfig())
+
+
+# Публикуем диапазон атомарно после проверки сплошного покрытия блоков.
+async def fetch(start, end):
+    for lo, hi, path in api_parts():
+        if (lo, hi) == (start, end):
+            return path
+        if start < hi and lo < end:
+            raise ValueError(f"Диапазон пересекается с уже сохранённым [{lo}, {hi})")
+    load_dotenv(ENV_FILE)
+    if not os.environ.get("ENVIO_API_TOKEN"):
+        raise ValueError("Задай ENVIO_API_TOKEN в окружении или в Код/.env")
+    client = hypersync.HypersyncClient(hypersync.ClientConfig(
+        url=HYPERSYNC_URL, api_token=os.environ["ENVIO_API_TOKEN"],
+        http_req_timeout_millis=15_000, max_num_retries=2,
+    ))
+    if await client.get_chain_id() != 1 or await client.get_height() <= end:
+        raise ValueError("HyperSync не подтвердил Ethereum mainnet и требуемую высоту")
+    history = [logs_at(src["config"], lo, hi) for lo, hi, src in sources(START, start)]
+    API.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=API, prefix=".fetch-") as tmp:
+        work = Path(tmp)
+        await collect(client, work / "provider", start, end, [PROVIDER])
+        provider = logs_at(work / "provider", start, end)
+        updates  = pl.concat([*history, provider]).filter(pl.col("topic0") == NEW_ORACLE)
+        oracles  = {ORACLE, *(addr(v) for v in updates["topic2"])} - {ZERO, None}
+        await collect(client, work / "config", start, end, [PROVIDER, CONFIG, *sorted(oracles)])
+        config = logs_at(work / "config", start, end)
+        tokens = tracked_tokens(pl.concat([*history, config]))
+        await collect(client, work / "tokens", start, end, tokens)
+        await collect(client, work / "pool", start, end, [AAVE_V3_POOL], tx=True)
+        await collect(client, work / "blocks", start, end + 1, [], blocks=True)
+        blocks = block_scan(start, end + 1, {"blocks": work / "blocks"}).collect()
+        if blocks.height != end - start + 1 or blocks["block_number"].n_unique() != blocks.height:
+            raise ValueError(f"HyperSync вернул неполный диапазон [{start}, {end})")
+        (work / "manifest.json").write_text(json.dumps({
+            "chain_id": 1, "start": start, "end": end, "pool": AAVE_V3_POOL,
+            "source": HYPERSYNC_URL, "tokens": tokens, "oracles": sorted(oracles),
+        }, indent=2))
+        destination = API / f"{start}_{end}"
+        work.rename(destination)
+        return destination
