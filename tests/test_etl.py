@@ -12,13 +12,28 @@ import polars as pl
 
 from aave_sim.etl import cli, sources
 from aave_sim.etl.cli import clip_exposures, deficit_changes, observed_flows
-from aave_sim.etl.decode import RAY, decode_pool, topic
+from aave_sim.etl.decode import RAY, amount_cols, decode_pool, topic
 from aave_sim.etl.sources import empty_logs
 from aave_sim.etl.state import (V35, V36, account_states, balance_changes, exposures, modern_balance,
                                 old_gho_balance, positions_at, token_units, user_modes)
 
 
 class ETLTests(unittest.TestCase):
+    # Явные цены перекрывают историю в том же блоке, будущие цены не входят в сборку.
+    def test_price_file_priority(self):
+        with TemporaryDirectory() as folder:
+            base  = Path(folder) / "history.parquet"
+            extra = Path(folder) / "rpc.parquet"
+            frame = pl.DataFrame({"asset": ["a", "a"], "block_number": [10, 11], "price_usd": [1., 2.]})
+            frame.write_parquet(base)
+            frame.head(1).with_columns(pl.lit(3.).alias("price_usd")).write_parquet(extra)
+            self.assertEqual(cli.load_prices([base, extra], 11).rows(), [("a", 10, 3.)])
+
+    # Неизвестная точность резерва сохраняет сырую сумму и явно пропускает оценку в токенах.
+    def test_missing_reserve_decimals(self):
+        self.assertEqual(amount_cols("amount", [15, 20, 35], ["a", "b", "c"], {"a": 1, "b": None}),
+                         {"amount_raw": ["15", "20", "35"], "amount": [1.5, None, None]})
+
     # Пустой ответ успешной выгрузки создаёт файл. После потери или усечения файла чтение завершается ошибкой.
     def test_log_inventory(self):
         with TemporaryDirectory() as folder:
@@ -27,20 +42,39 @@ class ETLTests(unittest.TestCase):
             for name in (*sources.LOG_STREAMS, "provider"):
                 asyncio.run(sources.collect(client, root / name, 10, 11, [sources.PROVIDER]))
             counts = dict.fromkeys((*sources.LOG_STREAMS, "provider"), 0)
-            sources.verify_part(root, {"log_rows": counts})
+            meta   = {"start": 10, "end": 11, "log_rows": counts}
+            with self.assertRaises(FileNotFoundError):
+                sources.verify_part(root, meta)
+            (root / "blocks").mkdir()
+            blocks = root / "blocks" / "blocks.parquet"
+            pl.DataFrame({"number": [10, 10]}).write_parquet(blocks)
+            with self.assertRaisesRegex(ValueError, "блок"):
+                sources.verify_part(root, meta)
+            pl.DataFrame({"number": [10, 11]}).write_parquet(blocks)
+            sources.verify_part(root, meta)
             with self.assertRaisesRegex(ValueError, "число логов tokens"):
-                sources.verify_part(root, {"log_rows": counts | {"tokens": 1}})
+                sources.verify_part(root, meta | {"log_rows": counts | {"tokens": 1}})
+            # Пулу с событиями нужен отдельный файл транзакций.
+            log = pl.from_dicts([{"block_number": 10, "transaction_hash": b"a"}], schema=empty_logs().schema)
+            log.write_parquet(root / "pool/logs.parquet")
+            pool_meta = meta | {"log_rows": counts | {"pool": 1}}
+            with self.assertRaisesRegex(FileNotFoundError, "transactions.parquet"):
+                sources.verify_part(root, pool_meta)
+            tx = pl.DataFrame({"hash": [b"b"], **{c: [b"x"] for c in sources.TX_CONTEXT}})
+            tx.write_parquet(root / "pool/transactions.parquet")
+            with self.assertRaisesRegex(ValueError, "контекст транзакций"):
+                sources.verify_part(root, pool_meta)
             (root / "tokens" / "logs.parquet").unlink()
             with self.assertRaises(FileNotFoundError):
                 sources.logs_at(root / "tokens", 10, 11)
             with self.assertRaises(FileNotFoundError):
-                sources.verify_part(root, {})
+                sources.verify_part(root, {"start": 10, "end": 11})
 
     # Полная сборка до запуска рынка должна публиковать читаемые таблицы, включая пустые состояния.
     def test_build_before_first_pool_event(self):
         with TemporaryDirectory() as folder:
             root  = Path(folder)
-            paths = {name: root / name for name in sources.LEGACY}
+            paths = {name: root / name for name in sources.HISTORICAL_RAW}
             for name, path in paths.items():
                 path.mkdir()
                 if name != "blocks":
@@ -50,13 +84,36 @@ class ETLTests(unittest.TestCase):
                           "base_fee_per_gas": [b"\x01"] * 2}).write_parquet(paths["blocks"] / "blocks.parquet")
             args = SimpleNamespace(start=lo, end=lo + 1, validation_from=None, test_from=None,
                                    out=root / "result", checkpoint=[], prices=[])
-            with patch.object(sources, "LEGACY", paths), patch.object(sources, "API", root / "api"), \
-                    patch.object(cli, "OLD_PRICES", root / "absent-prices"):
+            with patch.object(sources, "HISTORICAL_RAW", paths), patch.object(sources, "API", root / "api"), \
+                    patch.object(cli, "ORACLE_PRICES", root / "absent-prices"):
                 cli.build(args)
             self.assertEqual(pl.read_parquet(args.out / "decision_states/*.parquet").schema["emode"], pl.Int64)
             self.assertEqual(pl.read_parquet(args.out / "observed_flows_daily.parquet").height, 0)
             self.assertEqual(pl.read_parquet(args.out / "reserves.parquet").height, 0)
             self.assertTrue((args.out / f"checkpoint_{lo - 1}_accounts.parquet").is_file())
+
+    # Частичный файл транзакций оставляет пустой контекст после левого соединения.
+    def test_partial_pool_transactions(self):
+        with TemporaryDirectory() as folder:
+            pool = Path(folder)
+            logs = pl.from_dicts([{"block_number": 10, "log_index": i, "transaction_hash": tx,
+                                   "topic0": topic("UserEModeSet(address,uint8)"), "topic1": b"a" * 32,
+                                   "data": b"\x00" * 32} for i, tx in enumerate([b"a", b"b"])],
+                                 schema=empty_logs().schema)
+            logs.write_parquet(pool / "logs.parquet")
+            pl.DataFrame({"block_number": [10], "hash": [b"a"], "from": [b"sender"], "gas_used": [b"\x01"],
+                          "effective_gas_price": [b"\x01"]}).write_parquet(pool / "transactions.parquet")
+            src      = {"pool": pool, "tokens": pool / "tokens", "config": pool / "config"}
+            blocks   = pl.DataFrame({"block_number": [10], "time": [datetime(2025, 1, 1)]})
+            reserves = pl.DataFrame(schema=dict.fromkeys(("asset", "a_token", "stable_debt", "variable_debt"), pl.String)
+                                           | {"decimals": pl.Int64})
+            for name in ("tokens", "config"):
+                src[name].mkdir()
+                empty_logs().write_parquet(src[name] / "logs.parquet")
+            with patch.object(cli, "block_scan", return_value=blocks.lazy()):
+                with self.assertRaisesRegex(ValueError, "Неполный контекст транзакций пула"):
+                    cli.decode([(10, 11, src)], reserves, pool)
+            self.assertFalse((pool / "10").exists())
 
     # Проверяем добровольное действие позиции через управляющего и последний режим до блока решения.
     def test_mode_decisions_without_holdings(self):
@@ -71,6 +128,18 @@ class ETLTests(unittest.TestCase):
         self.assertEqual(roles.select("user", "role", "voluntary").rows(), [("owner", "emode_user", True)] * 3)
         query = pl.DataFrame({"user": ["owner"] * 3, "state_block": [4, 7, 8]})
         self.assertEqual(user_modes(query, events)["emode"].to_list(), [0, 43, 0])
+
+        # Первое действие может предшествовать окну; у нового адреса в блоке B возраст ещё неизвестен.
+        newcomer = events.tail(1).with_columns(pl.lit("new").alias("position"))
+        tables   = dict.fromkeys(("actions", "liquidations", "flash_loans"), empty)
+        tables["user_flags"]     = pl.concat([events, newcomer]).lazy()
+        tables["balance_deltas"] = pl.DataFrame({"user": ["owner"], "block_number": [4]}).lazy()
+        blocks = pl.DataFrame({"block_number": [4, 5, 7, 8], "time": [
+            datetime(2025, 1, 1) + timedelta(seconds=12 * b) for b in (4, 5, 7, 8)]})
+        args   = SimpleNamespace(validation_from=7, test_from=8)
+        result = cli.decision_events(tables, blocks, pl.col("block_number") == 8, args).collect()
+        self.assertEqual(sorted(result.select("user", "state_block", "split", "age_seconds").rows()),
+                         [("new", 7, "test", None), ("owner", 7, "test", 36)])
 
     # Одинаковый день, резерв и действие должны дать отдельный объём для каждого периода.
     def test_daily_flows_across_splits(self):

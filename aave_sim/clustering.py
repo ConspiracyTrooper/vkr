@@ -47,7 +47,10 @@ def fit(x, norms, k, method, seed):
     nearest = np.full(len(x), np.inf)
     for _ in range(1, k):
         nearest = np.minimum(nearest, ((x - centers[-1]) ** 2).sum(axis=1))
-        centers.append(x[rng.choice(len(x), p=nearest / nearest.sum())])
+        mass = nearest.sum()
+        if mass == 0:
+            raise ValueError(f"Меньше {k} различных профилей для выбора центров")
+        centers.append(x[rng.choice(len(x), p=nearest / mass)])
     centers = np.array(centers)
     for iteration in range(1, 151):
         squared = distances(x, norms, centers)

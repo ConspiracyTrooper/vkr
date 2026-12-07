@@ -14,7 +14,8 @@ import certifi
 import polars as pl
 from hypersync import signature_to_topic0
 
-from aave_sim.paths import LEGACY_INTERIM, RAW
+from aave_sim.paths import RAW
+from . import LEGACY_INTERIM
 
 RPC        = "https://ethereum-rpc.publicnode.com"
 BATCH      = 50                                    # адресов в одном пакетном запросе
@@ -63,10 +64,14 @@ def get_codes(batch):
     for attempt in range(8):
         try:
             req = urllib.request.Request(RPC, body, {"content-type": "application/json", "user-agent": "diploma-research"})
-            res = json.load(urllib.request.urlopen(req, timeout=60, context=SSL_CTX))
+            with urllib.request.urlopen(req, timeout=60, context=SSL_CTX) as response:
+                res = json.load(response)
             res = sorted(res, key=lambda r: r["id"])
+            # Код относится к адресу только при полном наборе идентификаторов запроса.
+            if [r["id"] for r in res] != list(range(len(batch))):
+                raise ValueError("Узел вернул неполный пакет eth_getCode")
             return [r["result"] for r in res]
-        except Exception as e:
+        except Exception:
             time.sleep(2 ** attempt * 5)
     raise RuntimeError("узел не отвечает")
 
@@ -89,7 +94,7 @@ def main():
     rows, t0 = [], time.time()
     for i in range(0, len(todo), BATCH):
         batch = todo[i:i + BATCH]
-        for a, c in zip(batch, get_codes(batch)):
+        for a, c in zip(batch, get_codes(batch), strict=True):
             rows.append((a, kind(c), (len(c) - 2) // 2))
         time.sleep(PAUSE)
         # Каждые 100 пакетов сохраняем прогресс и печатаем оценку времени

@@ -2,9 +2,9 @@
 
 import polars as pl
 
-from aave_sim.etl.decode import TOKEN_EVENTS, build_reserves, decode_config, decode_pool, decode_tokens, topic
-from aave_sim.etl.sources import LEGACY, TOKEN_INIT
-from aave_sim.paths import LEGACY_DECODED
+from aave_sim.etl.decode import POOL_TABLES, TOKEN_EVENTS, build_reserves, decode_config, decode_pool, decode_tokens, topic
+from aave_sim.etl.sources import HISTORICAL_RAW, TOKEN_INIT
+from . import LEGACY_DECODED
 
 
 # Используем блоки и транзакции из той же исторической выгрузки, что и логи.
@@ -24,8 +24,8 @@ def with_context(logs, src):
 # Записываем исторические таблицы в каталог, который используют legacy-скрипты.
 def main():
     LEGACY_DECODED.mkdir(parents=True, exist_ok=True)
-    config  = pl.read_parquet(LEGACY["config"] / "logs.parquet")
-    tokens  = pl.scan_parquet(LEGACY["tokens"] / "logs.parquet")
+    config  = pl.read_parquet(HISTORICAL_RAW["config"] / "logs.parquet")
+    tokens  = pl.scan_parquet(HISTORICAL_RAW["tokens"] / "logs.parquet")
     init    = tokens.filter(pl.col("topic0") == TOKEN_INIT).collect()
     reserves = build_reserves(config, init)
     reserves.write_parquet(LEGACY_DECODED / "reserves.parquet")
@@ -33,21 +33,20 @@ def main():
 
     # Загружаем контекст для событий пула и только распознанных событий токенов.
     decimals = dict(zip(reserves["asset"], reserves["decimals"]))
-    pool     = with_context(pl.read_parquet(LEGACY["pool"] / "logs.parquet"), LEGACY["pool"])
+    pool     = with_context(pl.read_parquet(HISTORICAL_RAW["pool"] / "logs.parquet"), HISTORICAL_RAW["pool"])
     counts, *tables = decode_pool(decimals, pool)
     print(counts)
-    names = ("actions", "liquidations", "reserve_rates", "user_flags", "flash_loans")
-    for name, frame in zip(names, tables, strict=True):
+    for name, frame in zip(POOL_TABLES, tables, strict=True):
         frame.write_parquet(LEGACY_DECODED / f"{name}.parquet")
         print(name, frame.shape)
     del pool, tables
 
     token_logs = tokens.filter(pl.col("topic0").is_in([topic(s) for s in TOKEN_EVENTS.values()])).collect()
-    counts, events = decode_tokens(reserves, with_context(token_logs, LEGACY["tokens"]))
+    counts, events = decode_tokens(reserves, with_context(token_logs, HISTORICAL_RAW["tokens"]))
     print(counts)
     print("остальные логи токенов:", tokens.select(pl.len()).collect().item() - token_logs.height)
     events.write_parquet(LEGACY_DECODED / "token_events.parquet")
-    config = decode_config(with_context(config, LEGACY["config"]))
+    config = decode_config(with_context(config, HISTORICAL_RAW["config"]))
     config.write_parquet(LEGACY_DECODED / "config_events.parquet")
     print("config_events", config.shape, "нераспознанных:", (config["event"] == "UNKNOWN").sum())
 

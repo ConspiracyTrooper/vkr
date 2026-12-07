@@ -117,6 +117,13 @@ def asof(left, right, keys, name, *, on="state_block"):
                                   on=on, by=keys, check_sortedness=False, suffix=name)
 
 
+# Для каждого резерва берём последнюю известную цену на заданном блоке.
+def with_oracle_price(rows, prices, *, block="block_number"):
+    observed = prices.select(pl.col("asset").alias("reserve"), pl.col("block_number").alias(block),
+                             pl.col("block_number").alias("price_block"), "price_usd")
+    return rows.sort(block).join_asof(observed.sort(block), on=block, by="reserve", check_sortedness=False)
+
+
 # Последний режим кошелька сохраняется и после закрытия всех позиций.
 def user_modes(queries, flags):
     modes = flags.filter(pl.col("event") == "UserEModeSet").select(
@@ -161,7 +168,7 @@ def health_wad(block, collateral, debt, weighted):
 
 
 # Точные границы для истории, приблизительная денежная оценка только по уже известным ценам.
-def value_positions(detail, blocks, reserves, rates, flags, config, prices):
+def price_positions(detail, blocks, reserves, rates, prices):
     detail = detail.join(reserves.select(pl.col("asset").alias("reserve"), "decimals", "symbol"),
                          on="reserve", how="left", validate="m:1")
     detail = detail.join(blocks.select(pl.col("block_number").alias("state_block"), pl.col("time").alias("state_time")),
@@ -172,9 +179,7 @@ def value_positions(detail, blocks, reserves, rates, flags, config, prices):
                          "liquidity_rate_raw", "variable_borrow_rate_raw")
     detail = asof(detail, rates, "reserve", "_rate").drop("log_index")
     dt = (pl.col("state_time") - pl.col("rate_time")).dt.total_seconds()
-    observed = prices.select(pl.col("asset").alias("reserve"), pl.col("block_number").alias("state_block"),
-                             pl.col("block_number").alias("price_block"), "price_usd")
-    detail = asof(detail, observed, "reserve", "_price")
+    detail = with_oracle_price(detail, prices, block="state_block")
     supply = pl.col("token_kind") == "a"
     inputs = detail.select("scaled", "token_kind", "state_block", dt.alias("seconds"),
                            pl.when(supply).then("liquidity_index_raw").otherwise("variable_borrow_index_raw"),
@@ -188,9 +193,13 @@ def value_positions(detail, blocks, reserves, rates, flags, config, prices):
     price = (pl.col("price_usd") * USD_UNIT).round().cast(INT_RAW)
     bias  = pl.when(~supply & (pl.col("state_block") >= V35)).then(scale - 1).otherwise(0)
     detail = detail.with_columns(((pl.col("balance_raw") * price + bias) // scale).alias("usd_base"))
-    detail = detail.with_columns((pl.col("usd_base") / USD_UNIT).alias("usd"))
+    return detail.with_columns((pl.col("usd_base") / USD_UNIT).alias("usd"))
 
-    # Исторические флаги залога и eMode привязываем к той же границе, что и баланс.
+
+
+# Залог и eMode берём на ту же границу блока, что и денежную оценку.
+def value_positions(detail, blocks, reserves, rates, flags, config, prices):
+    detail = price_positions(detail, blocks, reserves, rates, prices)
     collateral = flags.filter(pl.col("event").is_in(["CollateralEnabled", "CollateralDisabled"])).select(
         pl.col("block_number").alias("state_block"), "log_index", "reserve", pl.col("position").alias("user"),
         (pl.col("event") == "CollateralEnabled").alias("is_collateral"))
@@ -204,13 +213,13 @@ def value_positions(detail, blocks, reserves, rates, flags, config, prices):
         pl.col("block_number").alias("state_block"), "log_index",
         pl.col("subject").str.slice(-2).str.to_integer(base=16).alias("emode"),
         (pl.col("w1").cast(pl.Float64) / 10_000).alias("emode_lt"))
-    legacy = config.filter(pl.col("event") == "EModeAssetCategoryChanged").select(
+    old_categories = config.filter(pl.col("event") == "EModeAssetCategoryChanged").select(
         pl.col("block_number").alias("state_block"), "log_index", pl.col("subject").alias("reserve"),
         pl.col("w1").cast(pl.Int64).alias("old_emode"))
     modern = config.filter(pl.col("event") == "AssetCollateralInEModeChanged").select(
         pl.col("block_number").alias("state_block"), "log_index", pl.col("subject").alias("reserve"),
         pl.col("w0").cast(pl.Int64).alias("emode"), (pl.col("w1") == "1").alias("in_emode"))
-    for table, keys in ((lt, "reserve"), (cats, "emode"), (legacy, "reserve"), (modern, ["reserve", "emode"])):
+    for table, keys in ((lt, "reserve"), (cats, "emode"), (old_categories, "reserve"), (modern, ["reserve", "emode"])):
         detail = asof(detail, table, keys, "_config").drop("log_index")
     first_modern = modern["state_block"].min()
     applicable   = pl.col("old_emode") == pl.col("emode")

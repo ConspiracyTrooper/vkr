@@ -10,7 +10,8 @@ import sys
 
 import polars as pl
 
-from aave_sim.paths import DATA, LEGACY_DECODED as DEC, LEGACY_INTERIM
+from aave_sim.paths import DATA
+from . import LEGACY_DECODED as DEC, LEGACY_INTERIM
 
 OUT = LEGACY_INTERIM / "features"
 

@@ -3,7 +3,7 @@
 import polars as pl
 from hypersync import signature_to_topic0
 
-RAY = 10 ** 27                                   # масштаб ставок и индексов Aave
+RAY = 10 ** 27      # масштаб ставок и индексов Aave
 
 
 # ---------- служебные функции ----------
@@ -43,15 +43,18 @@ def base_cols(df):
 def amount_cols(prefix, raws, assets, decimals):
     return {
         f"{prefix}_raw": [str(r) for r in raws],
-        prefix:          [r / 10 ** decimals[a] if a in decimals else None for r, a in zip(raws, assets)],
+        prefix:          [r / 10 ** scale if scale is not None else None for r, scale in zip(raws, map(decimals.get, assets))],
     }
 
 
 # ---------- справочник резервов ----------
 
+RESERVE_INITIALIZED = "ReserveInitialized(address,address,address,address,address)"
+
+
 # Справочник строится из конфигурации пула и событий Initialized у токенов.
 def build_reserves(cfg, init):
-    ri  = cfg.filter(pl.col("topic0") == topic("ReserveInitialized(address,address,address,address,address)"))
+    ri  = cfg.filter(pl.col("topic0") == topic(RESERVE_INITIALIZED))
     rows = []
     for r in ri.iter_rows(named=True):
         d = r["data"]
@@ -88,6 +91,7 @@ def build_reserves(cfg, init):
 
 # ---------- события пула ----------
 
+POOL_TABLES = ("actions", "liquidations", "reserve_rates", "user_flags", "flash_loans")
 POOL_EVENTS = {
     "Supply":             "Supply(address,address,address,uint256,uint16)",
     "Withdraw":           "Withdraw(address,address,address,uint256)",
@@ -123,17 +127,15 @@ def decode_pool(decimals, logs):
     for name in ("Supply", "Withdraw", "Borrow", "Repay"):
         df = part(name)
         t1, t2, t3, d = (df[c].to_list() for c in ("topic1", "topic2", "topic3", "data"))
-        reserve = [addr(x) for x in t1]
-        raws = [word(x, 1 if name in ("Supply", "Borrow") else 0) for x in d]
-        cols = base_cols(df) | {"event": [name] * df.height, "reserve": reserve}
-        if name == "Supply":
-            cols |= {"position": [addr(x) for x in t2], "caller": [addr(x[0:32]) for x in d], "counterparty": [None] * df.height}
-        elif name == "Borrow":
-            cols |= {"position": [addr(x) for x in t2], "caller": [addr(x[0:32]) for x in d], "counterparty": [None] * df.height}
-        elif name == "Withdraw":
-            cols |= {"position": [addr(x) for x in t2], "caller": [addr(x) for x in t2], "counterparty": [addr(x) for x in t3]}
+        reserve  = [addr(x) for x in t1]
+        raws     = [word(x, 1 if name in ("Supply", "Borrow") else 0) for x in d]
+        position = [addr(x) for x in t2]
+        cols     = base_cols(df) | {"event": [name] * df.height, "reserve": reserve, "position": position}
+        if name == "Withdraw":
+            cols |= {"caller": position, "counterparty": [addr(x) for x in t3]}
         else:
-            cols |= {"position": [addr(x) for x in t2], "caller": [addr(x) for x in t3], "counterparty": [None] * df.height}
+            callers = t3 if name == "Repay" else [x[:32] for x in d]
+            cols |= {"caller": [addr(x) for x in callers], "counterparty": [None] * df.height}
         cols |= amount_cols("amount", raws, reserve, decimals)
         cols["rate_mode"]   = [word(x, 2) for x in d] if name == "Borrow" else [None] * df.height
         cols["borrow_rate"] = [word(x, 3) / RAY for x in d] if name == "Borrow" else [None] * df.height
@@ -156,22 +158,18 @@ def decode_pool(decimals, logs):
       | amount_cols("collateral_seized", [word(x, 1) for x in d], coll, decimals), strict=False)
 
     # Ставки и индексы начисления процентов
-    df = part("ReserveDataUpdated")
-    d = df["data"].to_list()
+    df     = part("ReserveDataUpdated")
+    fields = ("liquidity_rate", "stable_borrow_rate", "variable_borrow_rate", "liquidity_index", "variable_borrow_index")
+    data   = df["data"].to_list()
+    rays   = {name: [word(row, i) for row in data] for i, name in enumerate(fields)}
     rdu = pl.DataFrame({
         "time":                 df["time"].to_list(),
         "block_number":         df["block_number"].to_list(),
         "log_index":            df["log_index"].to_list(),
         "reserve":              [addr(x) for x in df["topic1"].to_list()],
-        "liquidity_rate":       [word(x, 0) / RAY for x in d],
-        "stable_borrow_rate":   [word(x, 1) / RAY for x in d],
-        "variable_borrow_rate": [word(x, 2) / RAY for x in d],
-        "liquidity_index":      [word(x, 3) / RAY for x in d],
-        "variable_borrow_index": [word(x, 4) / RAY for x in d],
-        "liquidity_index_raw":  [str(word(x, 3)) for x in d],
-        "variable_borrow_index_raw": [str(word(x, 4)) for x in d],
-        "liquidity_rate_raw":        [str(word(x, 0)) for x in d],
-        "variable_borrow_rate_raw":  [str(word(x, 2)) for x in d],
+        **{name: [value / RAY for value in values] for name, values in rays.items()},
+        **{f"{name}_raw": list(map(str, rays[name])) for name in
+           ("liquidity_index", "variable_borrow_index", "liquidity_rate", "variable_borrow_rate")},
     })
 
     # Прочие события пользователя: залог вкл/выкл, eMode, плохой долг, менеджеры позиций, смена типа ставки
@@ -243,7 +241,10 @@ def decode_tokens(reserves, logs):
             dec[r[col]] = r["decimals"]
     logs = logs.with_columns(("0x" + pl.col("address").bin.encode("hex")).alias("token"))
     d, t1, t2, tok, ev = (logs[c].to_list() for c in ("data", "topic1", "topic2", "token", "event"))
-    raws = [word(x, 0) for x in d]
+    raws      = [word(x, 0) for x in d]
+    increases = [word(x, 1) if e in ("Mint", "Burn") else None for x, e in zip(d, ev)]
+    # У BalanceTransfer индекс во втором слове, у Mint/Burn — в третьем.
+    indices   = [None if e == "Transfer" else word(x, 1 if e == "BalanceTransfer" else 2) for x, e in zip(d, ev)]
     out = pl.DataFrame(base_cols(logs) | {
         "event":            ev,
         "token":            tok,
@@ -251,12 +252,11 @@ def decode_tokens(reserves, logs):
         "reserve":          [res.get(t) for t in tok],
         "from_or_caller":   [addr(x) for x in t1],
         "to_or_target":     [addr(x) for x in t2],
-        "value_raw":        [str(r) for r in raws],
-        "value":            [r / 10 ** dec[t] if dec.get(t) is not None else None for r, t in zip(raws, tok)],
-        "balance_increase": [word(x, 1) if e in ("Mint", "Burn") else None for x, e in zip(d, ev)],
-        "balance_increase_raw": [str(word(x, 1)) if e in ("Mint", "Burn") else None for x, e in zip(d, ev)],
-        "index_raw":        [str(word(x, 2)) if e in ("Mint", "Burn") else (str(word(x, 1)) if e == "BalanceTransfer" else None) for x, e in zip(d, ev)],
-        "index":            [word(x, 2) / RAY if e in ("Mint", "Burn") else (word(x, 1) / RAY if e == "BalanceTransfer" else None) for x, e in zip(d, ev)],
+        **amount_cols("value", raws, tok, dec),
+        "balance_increase":     increases,
+        "balance_increase_raw": [str(v) if v is not None else None for v in increases],
+        "index_raw":            [str(v) if v is not None else None for v in indices],
+        "index":                [v / RAY if v is not None else None for v in indices],
     }, strict=False)
     return counts, out
 
@@ -273,7 +273,7 @@ CONFIG_EVENTS = [
     "AssetCollateralInEModeChanged(address,uint8,bool)", "AssetBorrowableInEModeChanged(address,uint8,bool)",
     "ReserveInterestRateStrategyChanged(address,address,address)", "ReserveInterestRateDataChanged(address,address,bytes)",
     "LiquidationGracePeriodChanged(address,uint40)", "PendingLtvChanged(address,uint256)", "ReserveDropped(address)",
-    "ReserveInitialized(address,address,address,address,address)", "UnbackedMintCapChanged(address,uint256,uint256)",
+    RESERVE_INITIALIZED, "UnbackedMintCapChanged(address,uint256,uint256)",
     "ATokenUpgraded(address,address,address)", "VariableDebtTokenUpgraded(address,address,address)",
     "StableDebtTokenUpgraded(address,address,address)", "ReserveStableRateBorrowing(address,bool)",
     "AssetSourceUpdated(address,address)", "FallbackOracleUpdated(address)", "BaseCurrencySet(address,uint256)",
@@ -293,17 +293,14 @@ def decode_config(logs):
     t2n  = {topic(s): s.split("(")[0] for s in CONFIG_EVENTS + EMODE_EVENTS}
     logs = logs.with_columns(pl.col("topic0").replace_strict(t2n, default="UNKNOWN", return_dtype=pl.String).alias("event"))
     d = logs["data"].to_list()
-    out = pl.DataFrame(base_cols(logs) | {
+    return pl.DataFrame(base_cols(logs) | {
         "contract": ["0x" + a.hex() for a in logs["address"].to_list()],
         "event":    logs["event"].to_list(),
         "topic0":   ["0x" + t.hex() for t in logs["topic0"].to_list()],
-        "subject":  [addr(x) if x is not None else None for x in logs["topic1"].to_list()],   # обычно адрес актива
-        "topic2":   [addr(x) if x is not None else None for x in logs["topic2"].to_list()],
+        "subject":  [addr(x) for x in logs["topic1"].to_list()],   # обычно адрес актива
+        "topic2":   [addr(x) for x in logs["topic2"].to_list()],
         # Первые три слова data без интерпретации: для каждого события смысл свой (см. заметку)
-        "w0": [str(word(x, 0)) if x is not None and len(x) >= 32 else None for x in d],
-        "w1": [str(word(x, 1)) if x is not None and len(x) >= 64 else None for x in d],
-        "w2": [str(word(x, 2)) if x is not None and len(x) >= 96 else None for x in d],
+        **{f"w{i}": [str(word(x, i)) if x is not None and len(x) >= 32 * (i + 1) else None for x in d] for i in range(3)},
     }, strict=False)
-    return out
 
 

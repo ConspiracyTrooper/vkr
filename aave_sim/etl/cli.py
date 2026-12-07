@@ -9,14 +9,13 @@ from tempfile import TemporaryDirectory
 import polars as pl
 from dotenv import load_dotenv
 
-from ..paths import ENV_FILE, LEGACY_DECODED, ROOT
+from ..paths import DATA, ENV_FILE, ROOT
 from .archive import market_at, prices_at, verify
-from .decode import build_reserves, decode_config, decode_pool, decode_tokens
-from .sources import CoverageGap, ETL_VERSION, PART_SIZE, START, TOKEN_INIT, block_scan, fetch, logs_at, sources
-from .state import KEY, account_states, asof, balance_changes, exposures, ledger, positions_at, user_modes, value_positions
+from .decode import POOL_TABLES, build_reserves, decode_config, decode_pool, decode_tokens
+from .sources import CoverageGap, ETL_VERSION, PART_SIZE, START, TOKEN_INIT, TX_CONTEXT, block_scan, fetch, logs_at, sources
+from .state import KEY, account_states, balance_changes, exposures, ledger, positions_at, user_modes, value_positions, with_oracle_price
 
-OLD_PRICES  = LEGACY_DECODED / "oracle_prices.parquet"
-TABLE_NAMES = ("actions", "liquidations", "reserve_rates", "user_flags", "flash_loans")
+ORACLE_PRICES = DATA / "interim" / "oracle" / "oracle_prices.parquet"
 
 
 # При пустом списке значений декодер ABI не может вывести тип столбца.
@@ -57,12 +56,12 @@ def decode(parts, reserves, work):
                     raise ValueError(f"Дубликаты в потоке {stream} в [{start}, {end})")
                 if stream == "pool":
                     if "from" not in logs.columns:
-                        if not logs.is_empty():
-                            raise ValueError(f"Отсутствуют транзакции для логов пула в [{start}, {end})")
-                        logs = logs.with_columns(pl.lit(None, dtype=pl.Binary).alias(col)
-                                                 for col in ("from", "gas_used", "effective_gas_price"))
+                        logs = logs.with_columns(pl.lit(None, dtype=pl.Binary).alias(col) for col in TX_CONTEXT)
+                    # Левое соединение сохраняет лог, даже если его транзакция не найдена.
+                    if any(logs.select(TX_CONTEXT).null_count().row(0)):
+                        raise ValueError(f"Неполный контекст транзакций пула в [{start}, {end})")
                     _, *decoded = decode_pool(decimals, logs)
-                    tables.update(dict(zip(TABLE_NAMES, decoded, strict=True)))
+                    tables.update(zip(POOL_TABLES, decoded, strict=True))
                 if stream == "tokens":
                     _, tokens = decode_tokens(reserves, logs)
                     if tokens["token_kind"].null_count():
@@ -96,17 +95,18 @@ def roles(actions, liq, flash, flags):
             pl.lit(voluntary).alias("voluntary"),
         )
 
+    liq   = liq.with_columns(pl.lit("LiquidationCall").alias("event"))
+    flash = flash.with_columns(pl.lit("FlashLoan").alias("event"))
     return pl.concat([
         participant(actions, "caller", {"Supply": "supplier", "Withdraw": "withdrawer",
                                         "Borrow": "borrower", "Repay": "repayer"}),
         participant(actions.filter(pl.col("position") != pl.col("caller")), "position", "position_owner", voluntary=False),
         # Согласованная единица наблюдения — позиция, включая решения её управляющего.
         participant(flags.filter(pl.col("event") == "UserEModeSet"), "position", "emode_user"),
-        participant(liq.with_columns(pl.lit("LiquidationCall").alias("event")), "liquidator", "liquidator"),
-        participant(liq.with_columns(pl.lit("LiquidationCall").alias("event")), "position", "liquidated", voluntary=False),
-        participant(flash.with_columns(pl.lit("FlashLoan").alias("event")), "initiator", "flash_initiator"),
-        participant(flash.filter(pl.col("target") != pl.col("initiator")).with_columns(
-            pl.lit("FlashLoan").alias("event")), "target", "flash_receiver", voluntary=False),
+        participant(liq, "liquidator", "liquidator"),
+        participant(liq, "position", "liquidated", voluntary=False),
+        participant(flash, "initiator", "flash_initiator"),
+        participant(flash.filter(pl.col("target") != pl.col("initiator")), "target", "flash_receiver", voluntary=False),
     ], how="vertical_relaxed").filter(pl.col("user").is_not_null())
 
 
@@ -121,34 +121,33 @@ def deficit_changes(flags):
 
 # Наблюдаемые потоки для исторической проверки симуляции.
 def observed_flows(actions, liquidations, deficits, prices, reserves, window, args):
-    sides = [
-        actions.filter(window).select("block_number", "time", "event", "reserve", "amount", "amount_raw"),
-        liquidations.filter(window).select("block_number", "time", pl.lit("LiquidationDebt").alias("event"),
-                                             pl.col("debt_asset").alias("reserve"),
-                                             pl.col("debt_to_cover").alias("amount"),
-                                             pl.col("debt_to_cover_raw").alias("amount_raw")),
-        liquidations.filter(window).select("block_number", "time", pl.lit("LiquidationCollateral").alias("event"),
-                                             pl.col("collateral_asset").alias("reserve"),
-                                             pl.col("collateral_seized").alias("amount"),
-                                             pl.col("collateral_seized_raw").alias("amount_raw")),
-        deficits.lazy().filter(window).select("block_number", "time", "event", "reserve", "amount", "amount_raw"),
-    ]
-    flows = pl.concat(sides, how="vertical_relaxed").collect()
-    observed = prices.select(pl.col("asset").alias("reserve"), "block_number", "price_usd",
-                             pl.col("block_number").alias("price_block"))
-    flows = asof(flows, observed, "reserve", "_flow", on="block_number")
-    return (flows.with_columns(
+    columns = ("block_number", "time", "event", "reserve", "amount", "amount_raw")
+    sides   = [actions.filter(window).select(columns)]
+    liquidations = liquidations.filter(window)
+    # Обе стороны ликвидации приводим к той же схеме, что и обычные действия.
+    for event, asset, amount in (("LiquidationDebt", "debt_asset", "debt_to_cover"),
+                                 ("LiquidationCollateral", "collateral_asset", "collateral_seized")):
+        sides.append(liquidations.select("block_number", "time", pl.lit(event).alias("event"),
+                                         pl.col(asset).alias("reserve"), pl.col(amount).alias("amount"),
+                                         pl.col(f"{amount}_raw").alias("amount_raw")))
+    sides.append(deficits.lazy().filter(window).select(columns))
+    flows = with_oracle_price(pl.concat(sides, how="vertical_relaxed"), prices.lazy())
+    daily = flows.with_columns(
         pl.col("time").dt.date().alias("day_utc"),
         period(pl.col("block_number"), args).alias("split"),
         (pl.col("amount") * pl.col("price_usd")).alias("usd"),
-        (pl.col("block_number") - pl.col("price_block")).alias("price_lag_blocks"))
-        .group_by("day_utc", "split", "reserve", "event").agg(
-            pl.len().alias("events"), pl.col("amount_raw").cast(pl.Int128).sum().alias("volume_raw"),
-            pl.col("usd").sum().alias("volume_usd"), pl.col("usd").null_count().alias("unpriced_events"),
-            pl.col("price_lag_blocks").max().alias("max_price_lag_blocks"))
-        .with_columns(pl.when(pl.col("unpriced_events") == 0).then("volume_usd").alias("volume_usd"))
-        .join(reserves.select(pl.col("asset").alias("reserve"), "symbol"), on="reserve", how="left")
-        .sort("day_utc", "split", "reserve", "event"))
+        (pl.col("block_number") - pl.col("price_block")).alias("price_lag_blocks"),
+    )
+    keys   = ["day_utc", "split", "reserve", "event"]
+    totals = daily.group_by(keys).agg(
+        pl.len().alias("events"), pl.col("amount_raw").cast(pl.Int128).sum().alias("volume_raw"),
+        pl.col("usd").sum().alias("volume_usd"), pl.col("usd").null_count().alias("unpriced_events"),
+        pl.col("price_lag_blocks").max().alias("max_price_lag_blocks"),
+    )
+    # При пропущенной цене частичная сумма не описывает оборот за день.
+    totals  = totals.with_columns(pl.when(pl.col("unpriced_events") == 0).then("volume_usd").alias("volume_usd"))
+    symbols = reserves.lazy().select(pl.col("asset").alias("reserve"), "symbol")
+    return totals.join(symbols, on="reserve", how="left").sort(keys).collect()
 
 
 # Границы периода вводятся явно, одним набором для решений и интервалов.
@@ -157,6 +156,31 @@ def period(block, args):
         return pl.lit("unassigned")
     return (pl.when(block < args.validation_from).then(pl.lit("train"))
             .when(block < args.test_from).then(pl.lit("validation")).otherwise(pl.lit("test")))
+
+
+# К каждому решению присоединяем состояние и возраст адреса до начала блока.
+def decision_events(tables, blocks, window, args):
+    participants = roles(tables["actions"], tables["liquidations"], tables["flash_loans"], tables["user_flags"])
+    clock        = blocks.lazy().select("block_number", "time")
+
+    # Первым появлением может быть как действие, так и входящий перевод.
+    keys        = ["user", "block_number"]
+    appearances = pl.concat([participants.select(keys), tables["balance_deltas"].select(keys)], how="vertical_relaxed")
+    first_seen  = appearances.group_by("user").agg(pl.col("block_number").min())
+    first_seen  = first_seen.join(clock, on="block_number").rename({"block_number": "first_seen_block", "time": "first_seen_time"})
+
+    # Решение в блоке B получает состояние на конец B−1.
+    events = participants.filter(window).with_columns(
+        (pl.col("block_number") - 1).alias("state_block"),
+        period(pl.col("block_number"), args).alias("split"),
+    )
+    state_clock = clock.rename({"block_number": "state_block", "time": "state_time"})
+    events      = events.join(first_seen, on="user").join(state_clock, on="state_block", how="left")
+
+    # При первом появлении адрес ещё не наблюдался в предыдущем блоке.
+    already_seen = pl.col("first_seen_block") <= pl.col("state_block")
+    age          = (pl.col("state_time") - pl.col("first_seen_time")).dt.total_seconds()
+    return events.with_columns(pl.when(already_seen).then(age).alias("age_seconds")).drop("first_seen_block", "first_seen_time")
 
 
 # Эпизод открывается в блоке после появления баланса. Длительность считается по временам начала блоков.
@@ -185,18 +209,32 @@ def clip_exposures(intervals, blocks, args):
 
 
 # Цены из RPC имеют приоритет в тех же блоках. As-of дальше никогда не смотрит вперёд.
-def load_prices(extra):
-    files = [p for p in [OLD_PRICES, *extra] if p.exists()]
+def load_prices(files, end):
     if not files:
         return pl.DataFrame(schema={"asset": pl.String, "block_number": pl.Int64, "price_usd": pl.Float64})
-    return pl.concat([pl.read_parquet(path, columns=["asset", "block_number", "price_usd"]) for path in files]
-                     ).unique(["asset", "block_number"], keep="last")
+    columns = ["asset", "block_number", "price_usd"]
+    prices  = pl.concat([pl.scan_parquet(path).select(columns) for path in files])
+    return prices.filter(pl.col("block_number") < end).unique(["asset", "block_number"], keep="last").collect()
 
 
 # Локальные пути остаются переносимыми вместе с репозиторием.
 def manifest_path(path):
     path = path.resolve()
     return str(path.relative_to(ROOT) if path.is_relative_to(ROOT) else path)
+
+
+# Публикуем таблицы окна и журналы, для которых нужна вся предыстория.
+def write_event_tables(tables, window, output):
+    # Газ сохраняем ровно один раз на транзакцию и держим отдельно от входов модели.
+    tx_cols = ["block_number", "tx_index", "tx_hash", "tx_from", "gas_used", "gas_price_gwei"]
+    tx_all  = [tables[k].filter(window).select(tx_cols)
+               for k in ("actions", "liquidations", "flash_loans", "user_flags")]
+    (pl.concat(tx_all, how="vertical_relaxed").unique("tx_hash")
+     .sort("block_number", "tx_index").sink_parquet(output / "transactions.parquet"))
+    for name, frame in tables.items():
+        if name not in ("balance_deltas", "user_flags", "reserve_rates", "config_events"):
+            frame = frame.filter(window)
+        frame.drop("gas_used", "gas_price_gwei", strict=False).sink_parquet(output / f"{name}.parquet")
 
 
 # Собираем состояние, разметку и инициализацию симуляции во временной папке.
@@ -211,7 +249,7 @@ def build(args):
         staging.mkdir()
         output.mkdir()
         decode(parts, reserves, staging)
-        tables = {name: table_at(staging, name) for name in (*TABLE_NAMES, "config_events", "balance_deltas")}
+        tables = {name: table_at(staging, name) for name in (*POOL_TABLES, "config_events", "balance_deltas")}
         blocks = table_at(staging, "blocks").collect()
         window = pl.col("block_number").is_between(args.start, args.end, closed="left")
         try:
@@ -224,30 +262,8 @@ def build(args):
         blocks = pl.concat([blocks, boundary])
         blocks.filter(window).write_parquet(output / "blocks.parquet")
 
-        # Газ сохраняем ровно один раз на транзакцию и держим отдельно от входов модели.
-        tx_cols = ["block_number", "tx_index", "tx_hash", "tx_from", "gas_used", "gas_price_gwei"]
-        tx_all  = [tables[k].filter(window).select(tx_cols)
-                   for k in ("actions", "liquidations", "flash_loans", "user_flags")]
-        (pl.concat(tx_all, how="vertical_relaxed").unique("tx_hash")
-         .sort("block_number", "tx_index").sink_parquet(output / "transactions.parquet"))
-        for name, frame in tables.items():
-            if name not in ("balance_deltas", "user_flags", "reserve_rates", "config_events"):
-                frame = frame.filter(window)
-            frame.drop("gas_used", "gas_price_gwei", strict=False).sink_parquet(output / f"{name}.parquet")
-
-        role_table = roles(tables["actions"], tables["liquidations"], tables["flash_loans"], tables["user_flags"])
-        first = pl.concat([role_table.select("user", "block_number"),
-                           tables["balance_deltas"].select("user", "block_number")], how="vertical_relaxed")
-        first = (first.group_by("user").agg(pl.col("block_number").min().alias("first_seen_block"))
-                 .join(blocks.lazy().select(pl.col("block_number").alias("first_seen_block"),
-                                             pl.col("time").alias("first_seen_time")), on="first_seen_block"))
-        decisions = (role_table.filter(window).join(first, on="user").with_columns(
-            (pl.col("block_number") - 1).alias("state_block"), period(pl.col("block_number"), args).alias("split"))
-            .join(blocks.lazy().select(pl.col("block_number").alias("state_block"),
-                                        pl.col("time").alias("state_time")), on="state_block", how="left")
-            .with_columns(pl.when(pl.col("first_seen_block") <= pl.col("state_block"))
-                          .then((pl.col("state_time") - pl.col("first_seen_time")).dt.total_seconds()).alias("age_seconds"))
-            .drop("first_seen_block", "first_seen_time"))
+        write_event_tables(tables, window, output)
+        decisions = decision_events(tables, blocks, window, args)
         decisions.sink_parquet(output / "decision_events.parquet")
 
         changes = balance_changes(tables["balance_deltas"].collect())
@@ -257,7 +273,8 @@ def build(args):
         flags  = tables["user_flags"].collect()
         rates  = tables["reserve_rates"].collect()
         config = tables["config_events"].collect()
-        prices = load_prices(args.prices).filter(pl.col("block_number") < args.end)
+        price_files = ([ORACLE_PRICES] if ORACLE_PRICES.is_file() else []) + args.prices
+        prices      = load_prices(price_files, args.end)
         prices.write_parquet(output / "oracle_prices.parquet")
         deficits = deficit_changes(flags).drop("gas_used", "gas_price_gwei", strict=False)
         deficits.write_parquet(output / "deficits.parquet")
@@ -277,7 +294,8 @@ def build(args):
             account_states(query, detail).write_parquet(output / f"checkpoint_{block}_accounts.parquet")
 
         # Считаем признаки для адреса в предыдущем блоке один раз, даже если там несколько транзакций.
-        query = user_modes(decisions.select("user", "state_block").unique().collect(), flags)
+        keys  = pl.scan_parquet(output / "decision_events.parquet").select("user", "state_block").unique()
+        query = user_modes(keys.collect(), flags)
         state = output / "decision_states"
         state.mkdir()
         # Даже у пустого окна есть один читаемый файл состояний с обычной схемой.
@@ -286,12 +304,15 @@ def build(args):
             detail = value_positions(positions_at(part, changes), blocks, reserves, rates, flags, config, prices)
             account_states(part, detail).write_parquet(state / f"{i:04d}.parquet")
 
+        previous = blocks.filter(pl.col("block_number") == args.start - 1)["time"]
         manifest = {
             "etl_version": ETL_VERSION, "chain_id": 1, "history_start": START, "start": args.start, "end_exclusive": args.end,
+            "before_start_time": previous.item().isoformat() if len(previous) else None,
+            "end_time": boundary["time"].item().isoformat(),
             "state_for_event": "end of block B-1", "checkpoint_blocks": checkpoints,
             "validation_from": args.validation_from, "test_from": args.test_from,
             "sources": [{"start": lo, "end": hi, "pool": manifest_path(src["pool"])} for lo, hi, src in parts],
-            "price_files": [manifest_path(p) for p in [OLD_PRICES, *args.prices] if p.exists()],
+            "price_files": [manifest_path(path) for path in price_files],
         }
         (output / "manifest.json").write_text(json.dumps(manifest, indent=2))
         output.rename(args.out)

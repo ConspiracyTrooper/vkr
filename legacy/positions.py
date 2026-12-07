@@ -15,7 +15,8 @@ import urllib.request
 
 import polars as pl
 
-from aave_sim.paths import LEGACY_DECODED as DEC, RAW
+from aave_sim.paths import RAW
+from . import LEGACY_DECODED as DEC
 from .fetch_oracle_prices import NODES, SSL_CTX
 
 

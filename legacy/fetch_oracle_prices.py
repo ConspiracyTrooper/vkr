@@ -17,7 +17,9 @@ from datetime import date, timedelta
 import certifi
 import polars as pl
 
-from aave_sim.paths import LEGACY_DECODED as DEC, LEGACY_INTERIM, RAW
+from aave_sim.etl.archive import words
+from aave_sim.paths import RAW
+from . import LEGACY_DECODED as DEC, LEGACY_INTERIM
 
 ORACLE   = "0x54586bE62E3c3580375aE3723C145253060Ca0C2"
 SELECTOR = "9d23d9f2"                             # getAssetsPrices(address[])
@@ -71,9 +73,10 @@ def encode(assets):
 
 # Разбор массива uint256 из ответа
 def decode(hexstr):
-    b = bytes.fromhex(hexstr[2:])
-    n = int.from_bytes(b[32:64], "big")
-    return [int.from_bytes(b[64 + 32 * i:96 + 32 * i], "big") for i in range(n)]
+    offset, count, *prices = words(hexstr, 2)
+    if offset != 32 or count != len(prices):
+        raise ValueError("Оракул вернул некорректный массив цен")
+    return prices
 
 
 # Один пакет блоков на одном узле; при ошибках — пауза и повтор
@@ -85,13 +88,18 @@ def fetch_chunk(args):
     for attempt in range(8):
         try:
             req = urllib.request.Request(node, body, {"content-type": "application/json", "user-agent": "diploma-research"})
-            res = sorted(json.load(urllib.request.urlopen(req, timeout=120, context=SSL_CTX)), key=lambda r: r["id"])
+            with urllib.request.urlopen(req, timeout=120, context=SSL_CTX) as response:
+                replies = json.load(response)
+            # В неполном пакете позиция ответа не совпадает с позицией запроса.
+            results = {r["id"]: r.get("result") for r in replies}
+            if len(results) != len(replies) or not results.keys() <= set(range(len(chunk))):
+                raise ValueError("Архивный узел вернул неожиданные ID запросов")
             rows = []
-            for (b, assets), r in zip(chunk, res):
-                if "result" not in r or r["result"] in (None, "0x"):
+            for i, (b, assets) in enumerate(chunk):
+                result = results.get(i)
+                if result in (None, "0x"):
                     continue                     # вызов отклонён — пропускаем блок
-                for a, p in zip(assets, decode(r["result"])):
-                    rows.append((b, a, p / 1e8))   # базовая валюта оракула — USD с 8 знаками
+                rows.extend((b, a, p / 1e8) for a, p in zip(assets, decode(result), strict=True))
             return rows
         except Exception:
             time.sleep(2 ** attempt)
