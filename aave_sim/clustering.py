@@ -14,12 +14,22 @@ VALID    = date(2025, 1, 1)
 TEST     = date(2026, 1, 1)
 FEATURES = [*COUNTS, "active_days", "for_others", "weeks_seen", "supply_weekly", "debt_weekly",
             "liquidations_done", "flash_initiated", "emode_changes", "priced_turnover"]
+HISTORY  = ["prior_quarters", *[f"prior_share_{c}" for c in COUNTS]]
+TURNOVER = pl.sum_horizontal([pl.when(pl.col(c).is_finite()).then(pl.col(c)).otherwise(0) for c in VOLUMES])
+MAX_ITERATIONS = 1000
 
 
 # При неполной долларовой оценке суммируем только известные категории операций.
-def matrix(frame):
-    turnover = pl.sum_horizontal(VOLUMES).alias("priced_turnover")
-    raw      = frame.with_columns(turnover).select(FEATURES).to_numpy()
+def matrix(frame, features=FEATURES):
+    if "prior_quarters" in features:
+        # Текущий квартал уже описан основными признаками. Доли считаем по более ранним наблюдениям адреса.
+        n     = pl.col("quarter").cum_count().over("user", order_by="quarter") - 1
+        frame = frame.with_columns(n.alias("prior_quarters"))
+        for count in COUNTS:
+            active = (pl.col(count) > 0).cast(pl.UInt32)
+            past   = active.cum_sum().over("user", order_by="quarter") - active
+            frame  = frame.with_columns((past / pl.col("prior_quarters").clip(lower_bound=1)).alias(f"prior_share_{count}"))
+    raw = frame.with_columns(TURNOVER.alias("priced_turnover")).select(features).to_numpy()
     assert np.isfinite(raw).all() and (raw >= 0).all()
     return np.ascontiguousarray(np.log1p(raw))
 
@@ -52,7 +62,7 @@ def fit(x, norms, k, method, seed):
             raise ValueError(f"Меньше {k} различных профилей для выбора центров")
         centers.append(x[rng.choice(len(x), p=nearest / mass)])
     centers = np.array(centers)
-    for iteration in range(1, 151):
+    for iteration in range(1, MAX_ITERATIONS + 1):
         squared = distances(x, norms, centers)
         weights = memberships(squared, method)
         if method == "fuzzy":
@@ -65,6 +75,8 @@ def fit(x, norms, k, method, seed):
         centers = updated
         if shift < 0.001:
             break
+    else:
+        raise RuntimeError(f"Центры не сошлись за {MAX_ITERATIONS} итераций: {method}, k={k}, seed={seed}, сдвиг {shift:.6g}")
     squared = distances(x, norms, centers)
     weights = memberships(squared, method)
     power   = 2 if method == "fuzzy" else 1
@@ -77,20 +89,23 @@ def targets(frame):
         "user", pl.col("quarter").alias("effective"), pl.lit(True).alias("observed"),
         *[pl.col(c).alias(f"next_{c}") for c in COUNTS + VOLUMES],
     )
-    pairs = frame.with_columns(pl.col("quarter").dt.offset_by("1q").alias("effective")).join(
+    # Пропуск всего квартала и правый край выборки оставляют цель неизвестной для всех адресов.
+    origins = frame.with_row_index("origin").with_columns(pl.col("quarter").dt.offset_by("1q").alias("effective"))
+    pairs   = origins.filter(pl.col("effective").is_in(frame["quarter"].unique().implode())).join(
         future, on=["user", "effective"], how="left", validate="1:1", maintain_order="left",
     )
     counts = pairs.select(pl.col(f"next_{c}").fill_null(0) for c in COUNTS).to_numpy()
     usd    = pairs.select(pl.when(pl.col("observed").is_null()).then(0)
                           .otherwise(pl.col(f"next_{v}")).alias(v) for v in VOLUMES).to_numpy()
+    usd    = np.where(np.isfinite(usd), usd, np.nan)
     flags  = np.column_stack((counts > 0, counts.sum(axis=1) == 0))
-    return pairs["effective"].to_numpy(), flags, usd
+    return pairs["origin"].to_numpy(), pairs["effective"].to_numpy(), flags, usd
 
 
 # Средние по типам оцениваем на тренировочных парах. Маскируем выходы с неизвестной ценой.
 def mean_by_type(weights, values):
     valid = np.isfinite(values)
-    return (weights.T @ np.nan_to_num(values)) / np.maximum(weights.T @ valid.astype(float), 1e-12)
+    return (weights.T @ np.where(valid, values, 0)) / np.maximum(weights.T @ valid.astype(float), 1e-12)
 
 
 # Подбираем вероятности под фактическую смесь весов, минимизируя Brier на обучающих парах.
@@ -128,38 +143,46 @@ def evaluate(weights, effective, flags, usd):
 
 # Учим преобразования и центры на 2023–2024. Вариант выбираем по результатам 2025 года.
 def run():
-    frame   = pl.read_parquet(OUT / "profiles.parquet").filter(pl.col("quarter") < TEST)
-    raw     = matrix(frame)
-    train   = (frame["quarter"] < VALID).to_numpy()
-    cap     = np.maximum(1, np.quantile(raw[train], 0.995, axis=0))
-    clipped = np.minimum(raw, cap)
-    scale   = np.maximum(0.5, clipped[train].std(axis=0))
-    x       = np.ascontiguousarray(clipped / scale)
-    norms   = (x**2).sum(axis=1, keepdims=True)
-    fit_x   = x[train]
-    fit_n   = norms[train]
-    effective, flags, usd = targets(frame)
-    # Правый край 2025 года не имеет следующей цели в рабочем наборе.
-    scored    = effective < np.datetime64(TEST)
-    check_x   = x[scored]
-    check_n   = norms[scored]
-    outcomes  = effective[scored], flags[scored], usd[scored]
-    benchmark = evaluate(np.ones((scored.sum(), 1)), *outcomes)[0]
-    scores    = [dict(method="global", k=1, **row) for row in benchmark]
+    frame = pl.scan_parquet(OUT / "profiles.parquet").filter(pl.col("quarter") < TEST).collect()
+    train = (frame["quarter"] < VALID).to_numpy()
+    scored, effective, flags, usd = targets(frame)
+    # Сравнение моделей требует пар с наблюдаемыми исходами во всех четырёх кварталах 2025 года.
+    expected = np.arange(np.datetime64(VALID, "M"), np.datetime64(TEST, "M"), np.timedelta64(3, "M"))
+    if not np.array_equal(np.unique(effective[effective >= np.datetime64(VALID)]), expected):
+        raise ValueError("Для валидации нужны профили за IV квартал 2024 года и все четыре квартала 2025 года")
+    if not (effective < np.datetime64(VALID)).any():
+        raise ValueError("Нет соседних обучающих кварталов для оценки вероятностей до валидации")
+    outcomes  = effective, flags, usd
+    benchmark = evaluate(np.ones((len(scored), 1)), *outcomes)[0]
+    scores    = [dict(feature_set="quarter", method="global", k=1, **row) for row in benchmark]
     winner    = None
     best      = np.inf
-    for k in range(2, 13):
-        for method in ("hard", "fuzzy"):
-            fits = [fit(fit_x, fit_n, k, method, seed) for seed in (17, 83)]
-            _, centers, iterations, shift = min(fits, key=lambda result: result[0])
+    # Меняем за раз одно условие: число центров на прежних признаках или историю при фиксированном k.
+    quarter_grid = [(k, "hard") for k in range(2, 25)] + [(k, "fuzzy") for k in range(2, 13)]
+    for feature_set, features, grid in (("quarter", FEATURES, quarter_grid), ("history", FEATURES + HISTORY, [(12, "hard")])):
+        raw     = matrix(frame, features)
+        cap     = np.maximum(1, np.quantile(raw[train], 0.995, axis=0))
+        clipped = np.minimum(raw, cap)
+        scale   = np.maximum(0.5, clipped[train].std(axis=0))
+        x       = np.ascontiguousarray(clipped / scale)
+        norms   = (x**2).sum(axis=1, keepdims=True)
+        fit_x, fit_n     = x[train], norms[train]
+        check_x, check_n = x[scored], norms[scored]
+        for k, method in grid:
+            fits = {seed: fit(fit_x, fit_n, k, method, seed) for seed in (17, 83)}
+            seed = min(fits, key=lambda s: fits[s][0])
+            _, centers, iterations, shift = fits[seed]
+            # Сохраняем сдвиги обоих стартов, чтобы порог можно было проверить по отчёту.
+            diagnostics = dict(selected_seed=seed, iterations_17=fits[17][2], shift_17=fits[17][3],
+                               iterations_83=fits[83][2], shift_83=fits[83][3])
             weights = memberships(distances(check_x, check_n, centers), method)
             rows, rates, means = evaluate(weights, *outcomes)
             score = np.mean([row["brier"] for row in rows])
-            scores.extend(dict(method=method, k=k, **row) for row in rows)
-            print(k, method, iterations, round(shift, 5), round(score, 7), flush=True)
+            scores.extend(dict(feature_set=feature_set, method=method, k=k, **row, **diagnostics) for row in rows)
+            print(feature_set, k, method, iterations, round(shift, 5), round(score, 7), flush=True)
             if score < best:
                 best   = score
-                winner = dict(method=method, k=k, features=FEATURES, cap=cap.tolist(), scale=scale.tolist(),
+                winner = dict(method=method, k=k, features=features, cap=cap.tolist(), scale=scale.tolist(),
                               centers=centers.tolist(), probabilities=rates.tolist(), mean_usd=means.tolist(),
                               actions=[*COUNTS, "idle"], fit_before=str(VALID), validation_before=str(TEST))
     # Сохраняем геометрию модели и результаты всех проверенных вариантов.
@@ -171,7 +194,7 @@ def run():
 
 # Применяем замороженную модель; отчёт о типах описывает только обучающие кварталы.
 def assign(frame, model):
-    x       = np.minimum(matrix(frame), model["cap"]) / model["scale"]
+    x       = np.minimum(matrix(frame, model["features"]), model["cap"]) / model["scale"]
     squared = distances(x, (x**2).sum(axis=1, keepdims=True), np.array(model["centers"]))
     weights = memberships(squared, model["method"])
     assert np.allclose(weights.sum(axis=1), 1)
@@ -192,9 +215,10 @@ def assign(frame, model):
         (pl.sum_horizontal(COUNTS) == 0).mean().alias("idle_share"),
         *[(pl.col(c) > 0).mean().alias(f"share_{c}") for c in [*COUNTS, "for_others", "weeks_seen",
            "liquidations_done", "flash_initiated", "flash_received", "emode_changes"]],
-        *[pl.col(c).median().alias(f"median_{c}") for c in ["supply_weekly", "debt_weekly", "active_days", *COUNTS]],
+        *[pl.col(c).filter(pl.col("weeks_seen") > 0).median().alias(f"median_{c}") for c in ["supply_weekly", "debt_weekly"]],
+        *[pl.col(c).median().alias(f"median_{c}") for c in ["active_days", *COUNTS]],
         (pl.col("debt_weekly") > 1).mean().alias("share_weekly_debt_over_1usd"),
-        pl.sum_horizontal(VOLUMES).median().alias("median_priced_turnover"),
+        TURNOVER.median().alias("median_priced_turnover"),
     ).sort("type_id")
     summary.write_csv(RESULTS / "types.csv")
 
