@@ -27,6 +27,7 @@ KNOWN_ADAPTERS = {
     "0xadc0a53095a0af87f3aa29fe0715b5c28016364e": "swap_collateral",       # Aave: Swap Collateral Adapter
     "0x35bb522b102326ea3f1141661df4626c87000e3e": "repay_with_collateral", # Aave: Repay With Collateral V3
 }
+ROUNDTRIP_EPS = 1e-4  # порог |net| / max(gross) для классификации внутритранзакционного MEV round-trip
 
 
 # При пустом списке значений декодер ABI не может вывести тип столбца.
@@ -181,33 +182,207 @@ def deficit_changes(flags):
             .with_columns(pl.col("delta_raw").cum_sum().over("reserve").alias("outstanding_deficit_raw")))
 
 
-# Наблюдаемые потоки для исторической проверки симуляции.
-def observed_flows(actions, liquidations, deficits, prices, reserves, window, args):
+# Неттинг операций по (tx_hash, position, reserve) для отделения внутритранзакционного MEV-шума.
+def net_actions_by_tx(actions, *, roundtrip_eps=ROUNDTRIP_EPS):
+    actions = attribute_adapter_withdraws(actions)
+    raw_sum = lambda ev: pl.col("amount_raw").cast(pl.Int128).filter(pl.col("event") == ev).sum().fill_null(0)
+    amt_sum = lambda ev: pl.col("amount").cast(pl.Float64).filter(pl.col("event") == ev).sum().fill_null(0.0)
+    keys    = ["block_number", "tx_index", "tx_hash", "time", "position", "reserve"]
+    per_res = actions.group_by(keys).agg(
+        raw_sum("Supply").alias("supply_raw"),
+        raw_sum("Withdraw").alias("withdraw_raw"),
+        raw_sum("Borrow").alias("borrow_raw"),
+        raw_sum("Repay").alias("repay_raw"),
+        amt_sum("Supply").alias("supply_amt"),
+        amt_sum("Withdraw").alias("withdraw_amt"),
+        amt_sum("Borrow").alias("borrow_amt"),
+        amt_sum("Repay").alias("repay_amt"),
+        pl.len().alias("n_logs"),
+    ).with_columns(
+        (pl.col("supply_raw") - pl.col("withdraw_raw")).alias("net_supply_raw"),
+        (pl.col("borrow_raw") - pl.col("repay_raw")).alias("net_borrow_raw"),
+        (pl.col("supply_amt") - pl.col("withdraw_amt")).alias("net_supply_amt"),
+        (pl.col("borrow_amt") - pl.col("repay_amt")).alias("net_borrow_amt"),
+    )
+    sw_rt = (
+        (pl.col("supply_raw") > 0) & (pl.col("withdraw_raw") > 0) &
+        (pl.col("net_supply_raw").abs().cast(pl.Float64) / pl.max_horizontal("supply_raw", "withdraw_raw").cast(pl.Float64) < roundtrip_eps)
+    )
+    br_rt = (
+        (pl.col("borrow_raw") > 0) & (pl.col("repay_raw") > 0) &
+        (pl.col("net_borrow_raw").abs().cast(pl.Float64) / pl.max_horizontal("borrow_raw", "repay_raw").cast(pl.Float64) < roundtrip_eps)
+    )
+    zero_i = pl.lit(0, dtype=pl.Int128)
+    zero_f = pl.lit(0.0, dtype=pl.Float64)
+    return per_res.with_columns(
+        sw_rt.alias("is_sw_roundtrip"),
+        br_rt.alias("is_br_roundtrip"),
+        pl.when(sw_rt).then(zero_i).otherwise(pl.max_horizontal("net_supply_raw", zero_i)).alias("persistent_supply_raw"),
+        pl.when(sw_rt).then(zero_i).otherwise(pl.max_horizontal(pl.col("withdraw_raw") - pl.col("supply_raw"), zero_i)).alias("persistent_withdraw_raw"),
+        pl.when(br_rt).then(zero_i).otherwise(pl.max_horizontal("net_borrow_raw", zero_i)).alias("persistent_borrow_raw"),
+        pl.when(br_rt).then(zero_i).otherwise(pl.max_horizontal(pl.col("repay_raw") - pl.col("borrow_raw"), zero_i)).alias("persistent_repay_raw"),
+        pl.when(sw_rt).then(zero_f).otherwise(pl.max_horizontal("net_supply_amt", zero_f)).alias("persistent_supply_amt"),
+        pl.when(sw_rt).then(zero_f).otherwise(pl.max_horizontal(pl.col("withdraw_amt") - pl.col("supply_amt"), zero_f)).alias("persistent_withdraw_amt"),
+        pl.when(br_rt).then(zero_f).otherwise(pl.max_horizontal("net_borrow_amt", zero_f)).alias("persistent_borrow_amt"),
+        pl.when(br_rt).then(zero_f).otherwise(pl.max_horizontal(pl.col("repay_amt") - pl.col("borrow_amt"), zero_f)).alias("persistent_repay_amt"),
+    )
+
+
+# Транзакционная таблица устойчивых решений на уровне (tx_hash, user) без MEVRoundtrip.
+def tx_decisions(actions, flags, blocks, prices, window, args, excluded=frozenset(), *, roundtrip_eps=ROUNDTRIP_EPS):
+    adapters = list(KNOWN_ADAPTERS)
+    win_act  = attribute_adapter_withdraws(actions.filter(window))
+    # Сохраняем контекст вызова (tx_from, адаптер) на уровне пары (tx_hash, position).
+    ctx = win_act.with_columns(
+        (pl.col("caller").is_not_null() & (pl.col("caller") != pl.col("position"))).alias("_va"),
+        (pl.col("tx_from").is_not_null() & (pl.col("tx_from") != pl.col("position"))).alias("_vc"),
+    ).with_columns(
+        pl.when("_va")
+        .then(pl.col("caller").replace_strict(KNOWN_ADAPTERS, default="other_adapter", return_dtype=pl.String))
+        .otherwise(pl.lit(None, dtype=pl.String))
+        .alias("_ak")
+    ).group_by("tx_hash", "position").agg(
+        pl.col("tx_from").first().alias("tx_from"),
+        pl.col("_va").any().alias("via_adapter"),
+        pl.col("_vc").any().alias("via_contract"),
+        pl.col("_ak").drop_nulls().first().alias("adapter_kind"),
+    )
+
+    netted = with_oracle_price(net_actions_by_tx(win_act, roundtrip_eps=roundtrip_eps), prices.lazy())
+    tx_act = netted.group_by("block_number", "tx_index", "tx_hash", "time", "position").agg(
+        (pl.col("persistent_supply_raw") > 0).any().alias("_has_s"),
+        (pl.col("persistent_withdraw_raw") > 0).any().alias("_has_w"),
+        (pl.col("persistent_borrow_raw") > 0).any().alias("_has_b"),
+        (pl.col("persistent_repay_raw") > 0).any().alias("_has_r"),
+        (pl.col("is_sw_roundtrip") | pl.col("is_br_roundtrip")).any().alias("has_roundtrip_leg"),
+        (pl.col("persistent_supply_amt") * pl.col("price_usd")).sum().alias("net_supply_usd"),
+        (pl.col("persistent_withdraw_amt") * pl.col("price_usd")).sum().alias("net_withdraw_usd"),
+        (pl.col("persistent_borrow_amt") * pl.col("price_usd")).sum().alias("net_borrow_usd"),
+        (pl.col("persistent_repay_amt") * pl.col("price_usd")).sum().alias("net_repay_usd"),
+        ((pl.col("supply_amt") + pl.col("withdraw_amt") + pl.col("borrow_amt") + pl.col("repay_amt"))
+         * pl.col("price_usd")).sum().alias("gross_volume_usd"),
+        pl.col("n_logs").sum().alias("n_logs"),
+        pl.col("reserve").n_unique().alias("n_reserves"),
+    ).with_columns(
+        pl.when(~pl.col("_has_s") & ~pl.col("_has_w") & ~pl.col("_has_b") & ~pl.col("_has_r")).then(pl.lit("MEVRoundtrip"))
+        .when(pl.col("_has_s") & ~pl.col("_has_w") & ~pl.col("_has_b") & ~pl.col("_has_r")).then(pl.lit("Supply"))
+        .when(~pl.col("_has_s") & pl.col("_has_w") & ~pl.col("_has_b") & ~pl.col("_has_r")).then(pl.lit("Withdraw"))
+        .when(~pl.col("_has_s") & ~pl.col("_has_w") & pl.col("_has_b") & ~pl.col("_has_r")).then(pl.lit("Borrow"))
+        .when(~pl.col("_has_s") & ~pl.col("_has_w") & ~pl.col("_has_b") & pl.col("_has_r")).then(pl.lit("Repay"))
+        .when(pl.col("_has_s") & ~pl.col("_has_w") & pl.col("_has_b") & ~pl.col("_has_r")).then(pl.lit("LeverageLoop"))
+        .when(~pl.col("_has_s") & pl.col("_has_w") & ~pl.col("_has_b") & pl.col("_has_r")).then(pl.lit("Deleverage"))
+        .when(pl.col("_has_s") & pl.col("_has_w") & ~pl.col("_has_b") & ~pl.col("_has_r")).then(pl.lit("CollateralSwap"))
+        .when(~pl.col("_has_s") & ~pl.col("_has_w") & pl.col("_has_b") & pl.col("_has_r")).then(pl.lit("DebtSwap"))
+        .otherwise(pl.lit("Rebalance")).alias("action_type")
+    ).filter(pl.col("action_type") != "MEVRoundtrip").drop("_has_s", "_has_w", "_has_b", "_has_r")
+    tx_act = tx_act.join(ctx, on=["tx_hash", "position"], how="left").rename({"position": "user"})
+
+    # Отдельные транзакции смены eMode / флага залога, не сопровождавшиеся денежными действиями этой позиции.
+    flag_events = ("UserEModeSet", "CollateralEnabled", "CollateralDisabled")
+    pure_flags  = (
+        flags.filter(window & pl.col("event").is_in(flag_events) & ~pl.col("position").is_in(adapters))
+        .join(win_act.select("tx_hash", "position").unique(), on=["tx_hash", "position"], how="anti")
+        .group_by("block_number", "tx_index", "tx_hash", "time", "position").agg(
+            pl.col("event").sort_by("log_index").last().alias("action_type"),
+            pl.col("tx_from").first().alias("tx_from"),
+            pl.len().alias("n_logs"),
+        )
+        .rename({"position": "user"})
+        .with_columns(
+            pl.lit(False).alias("has_roundtrip_leg"),
+            pl.lit(0.0).alias("net_supply_usd"),
+            pl.lit(0.0).alias("net_withdraw_usd"),
+            pl.lit(0.0).alias("net_borrow_usd"),
+            pl.lit(0.0).alias("net_repay_usd"),
+            pl.lit(0.0).alias("gross_volume_usd"),
+            pl.lit(0, dtype=pl.UInt32).alias("n_reserves"),
+            pl.lit(False).alias("via_adapter"),
+            (pl.col("tx_from").is_not_null() & (pl.col("tx_from") != pl.col("user"))).alias("via_contract"),
+            pl.lit(None, dtype=pl.String).alias("adapter_kind"),
+        )
+    )
+
+    combined      = pl.concat([tx_act, pure_flags], how="diagonal_relaxed")
+    excluded_list = sorted(excluded)
+    state_clock   = blocks.lazy().select(pl.col("block_number").alias("state_block"), pl.col("time").alias("state_time"))
+    return (
+        combined.with_columns(
+            (pl.col("block_number") - 1).alias("state_block"),
+            period(pl.col("block_number"), args).alias("split"),
+            pl.col("user").is_in(excluded_list).alias("is_excluded_exploit"),
+        )
+        .join(state_clock, on="state_block", how="left")
+        .sort("block_number", "tx_index", "user")
+    )
+
+
+# Наблюдаемые потоки для исторической проверки симуляции: раздельно валовые (gross) и чистые устойчивые (net_persistent).
+def observed_flows(actions, liquidations, deficits, prices, reserves, window, args, *, roundtrip_eps=ROUNDTRIP_EPS):
     columns = ("block_number", "time", "event", "reserve", "amount", "amount_raw")
-    sides   = [actions.filter(window).select(columns)]
-    liquidations = liquidations.filter(window)
+    win_act = actions.filter(window)
+    netted  = net_actions_by_tx(win_act, roundtrip_eps=roundtrip_eps)
+    # Разворачиваем устойчивые нетто-потоки по 4 сторонам к той же схеме (event, amount, amount_raw).
+    persistent_sides = []
+    for ev, raw_col, amt_col in (
+        ("Supply",   "persistent_supply_raw",   "persistent_supply_amt"),
+        ("Withdraw", "persistent_withdraw_raw", "persistent_withdraw_amt"),
+        ("Borrow",   "persistent_borrow_raw",   "persistent_borrow_amt"),
+        ("Repay",    "persistent_repay_raw",    "persistent_repay_amt"),
+    ):
+        persistent_sides.append(
+            netted.filter(pl.col(raw_col) > 0).select(
+                "block_number", "time", pl.lit(ev).alias("event"), "reserve",
+                pl.col(amt_col).alias("amount"), pl.col(raw_col).cast(pl.String).alias("amount_raw"),
+            )
+        )
+
+    non_act_sides = []
+    liquidations  = liquidations.filter(window)
     # Обе стороны ликвидации приводим к той же схеме, что и обычные действия.
     for event, asset, amount in (("LiquidationDebt", "debt_asset", "debt_to_cover"),
                                  ("LiquidationCollateral", "collateral_asset", "collateral_seized")):
-        sides.append(liquidations.select("block_number", "time", pl.lit(event).alias("event"),
-                                         pl.col(asset).alias("reserve"), pl.col(amount).alias("amount"),
-                                         pl.col(f"{amount}_raw").alias("amount_raw")))
-    sides.append(deficits.lazy().filter(window).select(columns))
-    flows = with_oracle_price(pl.concat(sides, how="vertical_relaxed"), prices.lazy())
-    daily = flows.with_columns(
-        pl.col("time").dt.date().alias("day_utc"),
-        period(pl.col("block_number"), args).alias("split"),
-        (pl.col("amount") * pl.col("price_usd")).alias("usd"),
-        (pl.col("block_number") - pl.col("price_block")).alias("price_lag_blocks"),
-    )
-    keys   = ["day_utc", "split", "reserve", "event"]
-    totals = daily.group_by(keys).agg(
-        pl.len().alias("events"), pl.col("amount_raw").cast(pl.Int128).sum().alias("volume_raw"),
-        pl.col("usd").sum().alias("volume_usd"), pl.col("usd").null_count().alias("unpriced_events"),
-        pl.col("price_lag_blocks").max().alias("max_price_lag_blocks"),
-    )
-    # При пропущенной цене частичная сумма не описывает оборот за день.
-    totals  = totals.with_columns(pl.when(pl.col("unpriced_events") == 0).then("volume_usd").alias("volume_usd"))
+        non_act_sides.append(liquidations.select("block_number", "time", pl.lit(event).alias("event"),
+                                                 pl.col(asset).alias("reserve"), pl.col(amount).alias("amount"),
+                                                 pl.col(f"{amount}_raw").alias("amount_raw")))
+    non_act_sides.append(deficits.lazy().filter(window).select(columns))
+
+    keys = ["day_utc", "split", "reserve", "event"]
+    # Агрегируем по дням заданный набор потоков с оценкой по цене оракула.
+    def aggregate_side(frames, prefix):
+        flows = with_oracle_price(pl.concat(frames, how="vertical_relaxed"), prices.lazy()).with_columns(
+            pl.col("time").dt.date().alias("day_utc"),
+            period(pl.col("block_number"), args).alias("split"),
+            (pl.col("amount") * pl.col("price_usd")).alias("usd"),
+            (pl.col("block_number") - pl.col("price_block")).alias("price_lag_blocks"),
+        )
+        return flows.group_by(keys).agg(
+            pl.len().alias(f"{prefix}events"),
+            pl.col("amount_raw").cast(pl.Int128).sum().alias(f"{prefix}volume_raw"),
+            pl.col("usd").sum().alias(f"{prefix}volume_usd"),
+            pl.col("usd").null_count().alias(f"{prefix}unpriced_events"),
+            pl.col("price_lag_blocks").max().alias(f"{prefix}max_price_lag_blocks"),
+        ).with_columns(
+            # При пропущенной цене частичная сумма не описывает оборот за день.
+            pl.when(pl.col(f"{prefix}unpriced_events") == 0).then(f"{prefix}volume_usd").alias(f"{prefix}volume_usd")
+        )
+
+    gross      = aggregate_side([win_act.select(columns), *non_act_sides], "gross_")
+    persistent = aggregate_side([*persistent_sides, *non_act_sides], "net_persistent_")
+    totals     = gross.join(
+        persistent.select(*keys, "net_persistent_events", "net_persistent_volume_raw", "net_persistent_volume_usd"),
+        on=keys, how="left",
+    ).with_columns(
+        pl.col("net_persistent_events").fill_null(0),
+        pl.col("net_persistent_volume_raw").fill_null(0),
+        pl.when(pl.col("gross_unpriced_events") == 0)
+        .then(pl.col("net_persistent_volume_usd").fill_null(0.0))
+        .otherwise(None)
+        .alias("net_persistent_volume_usd"),
+    ).rename({
+        "gross_events":               "events",
+        "gross_unpriced_events":      "unpriced_events",
+        "gross_max_price_lag_blocks": "max_price_lag_blocks",
+    })
     symbols = reserves.lazy().select(pl.col("asset").alias("reserve"), "symbol")
     return totals.join(symbols, on="reserve", how="left").sort(keys).collect()
 
@@ -348,6 +523,8 @@ def build(args):
         deficits.write_parquet(output / "deficits.parquet")
         observed_flows(tables["actions"], tables["liquidations"], deficits, prices, reserves, window, args).write_parquet(
             output / "observed_flows_daily.parquet")
+        tx_decisions(tables["actions"], tables["user_flags"], blocks, prices, window, args,
+                     excluded=excluded).sink_parquet(output / "tx_decisions.parquet")
 
         # Инициализацию строим на предыдущем блоке начала окна и каждого заданного периода.
         starts      = [b for b in (args.start, args.validation_from, args.test_from) if b is not None]

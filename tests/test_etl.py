@@ -149,9 +149,12 @@ class ETLTests(unittest.TestCase):
     # Одинаковый день, резерв и действие должны дать отдельный объём для каждого периода.
     def test_daily_flows_across_splits(self):
         args   = SimpleNamespace(validation_from=11, test_from=12)
-        volume = pl.DataFrame({"block_number": [10, 11, 12], "time": [datetime(2025, 1, 1)] * 3,
-                               "event": ["Supply"] * 3, "reserve": ["a"] * 3, "amount": [2., 3., 5.],
-                               "amount_raw": ["2", "3", "5"]})
+        volume = pl.DataFrame({
+            "block_number": [10, 11, 12], "tx_index": [0, 0, 0], "tx_hash": ["t1", "t2", "t3"],
+            "time": [datetime(2025, 1, 1)] * 3, "event": ["Supply"] * 3, "reserve": ["a"] * 3,
+            "position": ["u"] * 3, "caller": ["u"] * 3, "tx_from": ["u"] * 3,
+            "amount": [2., 3., 5.], "amount_raw": ["2", "3", "5"],
+        })
         empty  = volume.clear().select("time", "block_number", pl.col("reserve").alias("debt_asset"),
                                        pl.col("reserve").alias("collateral_asset"),
                                        pl.col("amount").alias("debt_to_cover"), pl.col("amount_raw").alias("debt_to_cover_raw"),
@@ -159,7 +162,8 @@ class ETLTests(unittest.TestCase):
         prices = pl.DataFrame({"asset": ["a"], "block_number": [9], "price_usd": [1.]})
         assets = pl.DataFrame({"asset": ["a"], "symbol": ["A"]})
         flows  = observed_flows(volume.lazy(), empty.lazy(), volume.clear(), prices, assets, pl.lit(True), args)
-        self.assertEqual(dict(flows.select("split", "volume_raw").rows()), {"train": 2, "validation": 3, "test": 5})
+        self.assertEqual(dict(flows.select("split", "gross_volume_raw").rows()), {"train": 2, "validation": 3, "test": 5})
+        self.assertEqual(dict(flows.select("split", "net_persistent_volume_raw").rows()), {"train": 2, "validation": 3, "test": 5})
 
     # Нулевой базовый порог, точность среднего LT и переходы версий влияют на сторону границы HF=1.
     def test_historical_collateral_and_health(self):
@@ -340,6 +344,84 @@ class ETLTests(unittest.TestCase):
         # Адаптеры не попадают в user для обычных операций.
         self.assertNotIn(weth_gw, result["user"].to_list())
         self.assertNotIn(repay_col, result["user"].to_list())
+
+    # Неттинг отделяет MEVRoundtrip в observed_flows и классифицирует составные стратегии в tx_decisions.
+    def test_tx_netting_mev_and_compositions(self):
+        t0        = datetime(2025, 10, 10, 12, 0, 0)
+        repay_col = "0x35bb522b102326ea3f1141661df4626c87000e3e"
+        alice     = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        bob       = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        bot       = "0xdddddddddddddddddddddddddddddddddddddddd"
+
+        # 1) tx_mev: MEV round-trip Supply 100000 + Withdraw 100000 в одном резерве (net=0).
+        # 2) tx_loop: LeverageLoop (Supply WETH 10 + Borrow USDC 20000).
+        # 3) tx_del: Deleverage через RepayWithCollateral (Withdraw WETH 5 на адаптере + Repay USDC 10000 на bob).
+        # 4) tx_cswap: CollateralSwap (Withdraw WETH 2 + Supply WBTC 0.1).
+        # 5) tx_dswap: DebtSwap (Repay USDC 5000 + Borrow USDT 5000).
+        rows = [
+            (100, 0, "tx_mev",   t0, "Supply",   "weth", bot,       bot,       bot,   100000.0, "100000"),
+            (100, 0, "tx_mev",   t0, "Withdraw", "weth", bot,       bot,       bot,   100000.0, "100000"),
+            (101, 0, "tx_loop",  t0, "Supply",   "weth", alice,     alice,     alice,     10.0, "10"),
+            (101, 0, "tx_loop",  t0, "Borrow",   "usdc", alice,     alice,     alice,  20000.0, "20000"),
+            (102, 0, "tx_del",   t0, "Withdraw", "weth", repay_col, repay_col, bob,        5.0, "5"),
+            (102, 0, "tx_del",   t0, "Repay",    "usdc", bob,       repay_col, bob,    10000.0, "10000"),
+            (103, 0, "tx_cswap", t0, "Withdraw", "weth", alice,     alice,     alice,      2.0, "2"),
+            (103, 0, "tx_cswap", t0, "Supply",   "wbtc", alice,     alice,     alice,      1.0, "1"),
+            (104, 0, "tx_dswap", t0, "Repay",    "usdc", bob,       bob,       bob,     5000.0, "5000"),
+            (104, 0, "tx_dswap", t0, "Borrow",   "usdt", bob,       bob,       bob,     5000.0, "5000"),
+        ]
+        actions = pl.DataFrame(rows, schema=[
+            "block_number", "tx_index", "tx_hash", "time", "event", "reserve",
+            "position", "caller", "tx_from", "amount", "amount_raw",
+        ], orient="row")
+        # Добавляем чистый UserEModeSet в отдельном tx и дублирующий в tx_loop (не должен создавать вторую строку).
+        flags = pl.DataFrame({
+            "block_number": [101, 105], "log_index": [9, 1], "tx_index": [0, 0],
+            "tx_hash": ["tx_loop", "tx_emode"], "time": [t0, t0],
+            "event": ["UserEModeSet", "UserEModeSet"], "position": [alice, alice], "tx_from": [alice, alice],
+        })
+        blocks = pl.DataFrame({"block_number": list(range(99, 106)),
+                               "time": [t0 + timedelta(seconds=12 * i) for i in range(7)]})
+        prices = pl.DataFrame({
+            "asset": ["weth", "usdc", "wbtc", "usdt"],
+            "block_number": [99] * 4,
+            "price_usd": [3000.0, 1.0, 60000.0, 1.0],
+        })
+        reserves = pl.DataFrame({"asset": ["weth", "usdc", "wbtc", "usdt"], "symbol": ["WETH", "USDC", "WBTC", "USDT"]})
+        args     = SimpleNamespace(validation_from=102, test_from=105)
+
+        dec = cli.tx_decisions(actions.lazy(), flags.lazy(), blocks, prices, pl.lit(True), args).collect()
+        by_tx = {r["tx_hash"]: r for r in dec.iter_rows(named=True)}
+
+        # MEV round-trip полностью исключён из tx_decisions.
+        self.assertNotIn("tx_mev", by_tx)
+        self.assertEqual(by_tx["tx_loop"]["action_type"],  "LeverageLoop")
+        self.assertEqual(by_tx["tx_del"]["action_type"],   "Deleverage")
+        self.assertEqual(by_tx["tx_del"]["user"],          bob)
+        self.assertEqual(by_tx["tx_del"]["adapter_kind"],  "repay_with_collateral")
+        self.assertEqual(by_tx["tx_cswap"]["action_type"], "CollateralSwap")
+        self.assertEqual(by_tx["tx_dswap"]["action_type"], "DebtSwap")
+        self.assertEqual(by_tx["tx_emode"]["action_type"], "UserEModeSet")
+        self.assertEqual(dec.height, 5)
+
+        # В observed_flows gross включает MEV round-trip (100010 WETH), а net_persistent — только 10 WETH.
+        empty_liq = pl.DataFrame(schema={
+            "block_number": pl.Int64, "time": pl.Datetime, "debt_asset": pl.String, "collateral_asset": pl.String,
+            "debt_to_cover": pl.Float64, "debt_to_cover_raw": pl.String,
+            "collateral_seized": pl.Float64, "collateral_seized_raw": pl.String,
+        })
+        empty_def = pl.DataFrame(schema={
+            "block_number": pl.Int64, "time": pl.Datetime, "event": pl.String,
+            "reserve": pl.String, "amount": pl.Float64, "amount_raw": pl.String,
+        })
+        flows = observed_flows(actions.lazy(), empty_liq.lazy(), empty_def, prices, reserves, pl.lit(True), args)
+        weth_train_supply = flows.filter(
+            (pl.col("split") == "train") & (pl.col("reserve") == "weth") & (pl.col("event") == "Supply")
+        ).row(0, named=True)
+        self.assertEqual(weth_train_supply["gross_volume_raw"], 100010)
+        self.assertEqual(weth_train_supply["net_persistent_volume_raw"], 10)
+        self.assertAlmostEqual(weth_train_supply["gross_volume_usd"], 100010 * 3000.0)
+        self.assertAlmostEqual(weth_train_supply["net_persistent_volume_usd"], 10 * 3000.0)
 
 
 if __name__ == "__main__":
