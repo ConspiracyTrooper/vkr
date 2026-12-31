@@ -10,6 +10,8 @@ import polars as pl
 from dotenv import load_dotenv
 
 from ..paths import DATA, ENV_FILE, ROOT
+from ..protocol import (EXCLUDED_ADDRESSES_PATH, TEST_FROM_BLOCK, VALIDATION_FROM_BLOCK,
+                        load_excluded_addresses, protocol_manifest)
 from .archive import market_at, prices_at, verify
 from .decode import POOL_TABLES, build_reserves, decode_config, decode_pool, decode_tokens
 from .sources import CoverageGap, ETL_VERSION, PART_SIZE, START, TOKEN_INIT, TX_CONTEXT, block_scan, fetch, logs_at, sources
@@ -158,8 +160,8 @@ def period(block, args):
             .when(block < args.test_from).then(pl.lit("validation")).otherwise(pl.lit("test")))
 
 
-# К каждому решению присоединяем состояние и возраст адреса до начала блока.
-def decision_events(tables, blocks, window, args):
+# К каждому решению присоединяем состояние, возраст адреса и флаг эксплойтера до начала блока.
+def decision_events(tables, blocks, window, args, excluded=frozenset()):
     participants = roles(tables["actions"], tables["liquidations"], tables["flash_loans"], tables["user_flags"])
     clock        = blocks.lazy().select("block_number", "time")
 
@@ -170,9 +172,11 @@ def decision_events(tables, blocks, window, args):
     first_seen  = first_seen.join(clock, on="block_number").rename({"block_number": "first_seen_block", "time": "first_seen_time"})
 
     # Решение в блоке B получает состояние на конец B−1.
+    excluded_list = sorted(excluded)
     events = participants.filter(window).with_columns(
         (pl.col("block_number") - 1).alias("state_block"),
         period(pl.col("block_number"), args).alias("split"),
+        pl.col("user").is_in(excluded_list).alias("is_excluded_exploit"),
     )
     state_clock = clock.rename({"block_number": "state_block", "time": "state_time"})
     events      = events.join(first_seen, on="user").join(state_clock, on="state_block", how="left")
@@ -263,7 +267,11 @@ def build(args):
         blocks.filter(window).write_parquet(output / "blocks.parquet")
 
         write_event_tables(tables, window, output)
-        decisions = decision_events(tables, blocks, window, args)
+        excluded_path = getattr(args, "excluded_addresses", None)
+        if excluded_path is None and EXCLUDED_ADDRESSES_PATH.is_file():
+            excluded_path = EXCLUDED_ADDRESSES_PATH
+        excluded  = load_excluded_addresses(excluded_path) if excluded_path is not None else frozenset()
+        decisions = decision_events(tables, blocks, window, args, excluded=excluded)
         decisions.sink_parquet(output / "decision_events.parquet")
 
         changes = balance_changes(tables["balance_deltas"].collect())
@@ -311,6 +319,7 @@ def build(args):
             "end_time": boundary["time"].item().isoformat(),
             "state_for_event": "end of block B-1", "checkpoint_blocks": checkpoints,
             "validation_from": args.validation_from, "test_from": args.test_from,
+            "protocol": protocol_manifest(excluded_path),
             "sources": [{"start": lo, "end": hi, "pool": manifest_path(src["pool"])} for lo, hi, src in parts],
             "price_files": [manifest_path(path) for path in price_files],
         }
@@ -377,6 +386,10 @@ def main():
         command.add_argument("--out", type=Path, required=True)
     make.add_argument("--validation-from", type=int)
     make.add_argument("--test-from", type=int)
+    make.add_argument("--use-protocol", action="store_true",
+                      help="Взять границы validation/test из aave_sim.protocol")
+    make.add_argument("--excluded-addresses", type=Path,
+                      help="JSON со списком исключённых адресов эксплойтеров")
     make.add_argument("--checkpoint", type=int, action="append", default=[])
     make.add_argument("--prices", type=Path, action="append", default=[])
     prices.add_argument("--step", type=int, required=True)
@@ -395,11 +408,18 @@ def main():
             parser.error(f"Одна выгрузка ограничена {PART_SIZE} блоками")
         print(asyncio.run(fetch(args.start, args.end)))
     if args.command == "build":
+        if args.use_protocol:
+            if args.validation_from is not None or args.test_from is not None:
+                parser.error("Не совмещай --use-protocol с явными --validation-from / --test-from")
+            args.validation_from = VALIDATION_FROM_BLOCK
+            args.test_from       = TEST_FROM_BLOCK
         if (args.validation_from is not None or args.test_from is not None) and not (
             args.validation_from is not None and args.test_from is not None
             and args.start < args.validation_from < args.test_from < args.end
         ):
             parser.error("Нужны start < validation-from < test-from < end")
+        if args.excluded_addresses is not None and not args.excluded_addresses.is_file():
+            parser.error("Указан отсутствующий файл списка исключений")
         if any(not START <= b < args.end for b in args.checkpoint):
             parser.error("Checkpoint вне сохранённой истории")
         if any(not path.is_file() for path in args.prices):

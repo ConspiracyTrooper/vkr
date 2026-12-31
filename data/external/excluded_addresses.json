@@ -1,0 +1,106 @@
+{
+  "version": "1.0",
+  "updated": "2026-12-25",
+  "policy": "Адреса эксплойтеров исключаются из обучения моделей поведения и кластеризации через флаг is_excluded_exploit в decision_events, но сохраняются в balance_changes, observed_flows_daily, deficits и чекпоинтах пула, поскольку их операции реально изменяли ликвидность, загрузку резервов и плохой долг протокола.",
+  "incidents": [
+    {
+      "id": "kelpdao_2026_04_18",
+      "name": "KelpDAO rsETH LayerZero Bridge Exploit",
+      "date_utc": "2026-04-18",
+      "split": "validation",
+      "description": "Компрометация моста LayerZero V2 (Unichain -> Ethereum, 1-of-1 DVN) с выпуском 116 500 необеспеченных rsETH. Атакующий распределил токены по кластеру адресов и использовал rsETH как залог в Aave v3 для займа WETH, что привело к 100% загрузке WETH, массовому выводу (13 842 вывода 19.04.2026) и списанию плохого долга 06.05.2026.",
+      "sources": [
+        "https://governance.aave.com/t/rseth-incident-report-april-20-2026/24580",
+        "https://etherscan.io/address/0x1f4c1c2e610f089d6914c4448e6f21cb0db3adef",
+        "https://etherscan.io/address/0x8d11aeac74267dd5c56d371bf4ae1afa174c2d49",
+        "https://etherscan.io/address/0x8b1b6c9a6db1304000412dd21ae6a70a82d60d3b"
+      ],
+      "addresses": [
+        {
+          "address": "0x1f4c1c2e610f089d6914c4448e6f21cb0db3adef",
+          "label": "Kelp DAO Exploiter 3",
+          "role": "aave_borrower",
+          "active_in_aave_v3_eth_core": true,
+          "onchain_evidence": "2026-04-18 17:38:47-17:43:47 UTC (блоки 24908301-24908325): внёс 53 000 rsETH, занял 52 440,58 WETH; 2026-05-06 блок 25037701: DeficitCreated 52 569,55 WETH."
+        },
+        {
+          "address": "0x8d11aeac74267dd5c56d371bf4ae1afa174c2d49",
+          "label": "Kelp DAO Exploiter 6",
+          "role": "aave_borrower",
+          "active_in_aave_v3_eth_core": true,
+          "onchain_evidence": "2026-04-18 17:50:23-17:52:47 UTC (блоки 24908358-24908370): внёс 400 rsETH, занял 393,92 WETH; 2026-05-06 блок 25037701: DeficitCreated 394,88 WETH."
+        },
+        {
+          "address": "0x8b1b6c9a6db1304000412dd21ae6a70a82d60d3b",
+          "label": "Kelp DAO Exploiter (Primary Receiver)",
+          "role": "bridge_receiver",
+          "active_in_aave_v3_eth_core": false,
+          "onchain_evidence": "Основной получатель 116 500 rsETH из RSETH_OFTAdapter, распределивший средства по адресам кластера; прямых вызовов Aave v3 Ethereum Core не зафиксировано."
+        },
+        {
+          "address": "0x5d3919f12bcc35c26eee5f8226a9bee90c257ccc",
+          "label": "Kelp DAO Exploiter 1",
+          "role": "cluster_branch",
+          "active_in_aave_v3_eth_core": false,
+          "onchain_evidence": "Адрес кластера KelpDAO (Etherscan); прямых действий в Aave v3 Ethereum Core не зафиксировано."
+        },
+        {
+          "address": "0xbb6a6006eb71205e977eceb19fcad1c8d631c787",
+          "label": "Kelp DAO Exploiter 2",
+          "role": "cluster_branch",
+          "active_in_aave_v3_eth_core": false,
+          "onchain_evidence": "Адрес кластера KelpDAO (Etherscan); прямых действий в Aave v3 Ethereum Core не зафиксировано."
+        },
+        {
+          "address": "0xeba786c9517a4823a5cfd9c72e4e80bf8168129b",
+          "label": "Kelp DAO Exploiter 4",
+          "role": "cluster_branch",
+          "active_in_aave_v3_eth_core": false,
+          "onchain_evidence": "Адрес кластера KelpDAO (Etherscan); прямых действий в Aave v3 Ethereum Core не зафиксировано."
+        },
+        {
+          "address": "0xcbb24a6b4dafaaa1a759a2f413ea0eb6ae1455cc",
+          "label": "Kelp DAO Exploiter 5",
+          "role": "cluster_branch",
+          "active_in_aave_v3_eth_core": false,
+          "onchain_evidence": "Адрес кластера KelpDAO (Etherscan); прямых действий в Aave v3 Ethereum Core не зафиксировано."
+        },
+        {
+          "address": "0x1b748b680373a1dd70a2319261328cab2a6f644c",
+          "label": "Kelp DAO Exploiter 7",
+          "role": "cluster_branch",
+          "active_in_aave_v3_eth_core": false,
+          "onchain_evidence": "Адрес кластера KelpDAO (Etherscan); прямых действий в Aave v3 Ethereum Core не зафиксировано."
+        },
+        {
+          "address": "0xe9e2f48bb0018276391aec240abb46e8c3cad181",
+          "label": "Kelp DAO Exploiter 8",
+          "role": "cluster_branch",
+          "active_in_aave_v3_eth_core": false,
+          "onchain_evidence": "Адрес кластера KelpDAO (Etherscan); прямых действий в Aave v3 Ethereum Core не зафиксировано."
+        }
+      ]
+    },
+    {
+      "id": "binance_2026_10_29",
+      "name": "Binance Hot Wallet Exploit",
+      "date_utc": "2026-10-29",
+      "split": "test",
+      "description": "Компрометация горячих кошельков Binance (~6,3-6,4 млрд USD, атрибуция ФБР/Elliptic/TRM: TraderTraitor/Lazarus). Адрес атакующего за 40 минут до экстренной заморозки рынков внёс 60 млн USDT в Aave v3 Ethereum Core и занял 19 762,41 WETH, после чего Aave Guardian заморозил 32 резерва Ethereum Core на сутки.",
+      "sources": [
+        "https://governance.aave.com/t/binance-hot-wallet-exploit-aaves-response/25954",
+        "https://www.elliptic.co/insights/binance-largest-hack-in-history/",
+        "https://etherscan.io/address/0x8d53903625b8e839b9df4bd28b0efb1cd6b8639a"
+      ],
+      "addresses": [
+        {
+          "address": "0x8d53903625b8e839b9df4bd28b0efb1cd6b8639a",
+          "label": "Binance Hot Wallet Exploiter (Aave V3 Borrower)",
+          "role": "aave_borrower",
+          "active_in_aave_v3_eth_core": true,
+          "onchain_evidence": "2026-10-29 20:57:59-21:00:59 UTC (блоки 26300936, 26300942, 26300947, 26300951): внёс 10 млн + 50 млн = 60 млн USDT, занял 3 271,43 + 16 490,99 = 19 762,41 WETH через WrappedTokenGatewayV3."
+        }
+      ]
+    }
+  ]
+}

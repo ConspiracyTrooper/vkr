@@ -88,9 +88,13 @@ class ETLTests(unittest.TestCase):
                     patch.object(cli, "ORACLE_PRICES", root / "absent-prices"):
                 cli.build(args)
             self.assertEqual(pl.read_parquet(args.out / "decision_states/*.parquet").schema["emode"], pl.Int64)
+            self.assertEqual(pl.read_parquet(args.out / "decision_events.parquet").schema["is_excluded_exploit"], pl.Boolean)
             self.assertEqual(pl.read_parquet(args.out / "observed_flows_daily.parquet").height, 0)
             self.assertEqual(pl.read_parquet(args.out / "reserves.parquet").height, 0)
             self.assertTrue((args.out / f"checkpoint_{lo - 1}_accounts.parquet").is_file())
+            manifest = cli.json.loads((args.out / "manifest.json").read_text())
+            self.assertEqual(manifest["protocol"]["excluded_addresses_count"], 10)
+            self.assertEqual(manifest["protocol"]["excluded_addresses_file"], "data/external/excluded_addresses.json")
 
     # Частичный файл транзакций оставляет пустой контекст после левого соединения.
     def test_partial_pool_transactions(self):
@@ -137,9 +141,10 @@ class ETLTests(unittest.TestCase):
         blocks = pl.DataFrame({"block_number": [4, 5, 7, 8], "time": [
             datetime(2025, 1, 1) + timedelta(seconds=12 * b) for b in (4, 5, 7, 8)]})
         args   = SimpleNamespace(validation_from=7, test_from=8)
-        result = cli.decision_events(tables, blocks, pl.col("block_number") == 8, args).collect()
-        self.assertEqual(sorted(result.select("user", "state_block", "split", "age_seconds").rows()),
-                         [("new", 7, "test", None), ("owner", 7, "test", 36)])
+        result = cli.decision_events(tables, blocks, pl.col("block_number") == 8, args,
+                                     excluded=frozenset({"owner"})).collect()
+        self.assertEqual(sorted(result.select("user", "state_block", "split", "age_seconds", "is_excluded_exploit").rows()),
+                         [("new", 7, "test", None, False), ("owner", 7, "test", 36, True)])
 
     # Одинаковый день, резерв и действие должны дать отдельный объём для каждого периода.
     def test_daily_flows_across_splits(self):
@@ -231,6 +236,23 @@ class ETLTests(unittest.TestCase):
         events = deficit_changes(flags)
         self.assertEqual(events["outstanding_deficit_raw"].to_list(), [100, 70])
         self.assertEqual(events["counterparty"][1], "0x" + user.hex())
+
+    # Флаг --use-protocol подставляет границы протокола и запрещает смешивание с ручными.
+    def test_cli_use_protocol_flag(self):
+        captured = {}
+        def fake_build(args):
+            captured["validation_from"] = args.validation_from
+            captured["test_from"]       = args.test_from
+
+        with TemporaryDirectory() as folder:
+            out = str(Path(folder) / "out")
+            argv_ok = ["etl", "build", "--start", "16494436", "--end", "26371184", "--use-protocol", "--out", out]
+            with patch("sys.argv", argv_ok), patch.object(cli, "build", side_effect=fake_build):
+                cli.main()
+            self.assertEqual(captured, {"validation_from": 23_479_244, "test_from": 25_096_820})
+            argv_bad = argv_ok + ["--validation-from", "20000000"]
+            with patch("sys.argv", argv_bad), self.assertRaises(SystemExit):
+                cli.main()
 
 
 if __name__ == "__main__":
