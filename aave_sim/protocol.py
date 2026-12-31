@@ -75,7 +75,7 @@ def protocol_manifest(excluded_path=None):
     }
     if excluded_path is not None:
         resolved = Path(excluded_path).resolve()
-        rel_path = str(resolved.relative_to(ROOT) if resolved.is_relative_to(ROOT) else resolved)
+        rel_path = resolved.relative_to(ROOT).as_posix() if resolved.is_relative_to(ROOT) else resolved.as_posix()
         digest   = hashlib.sha256(resolved.read_bytes()).hexdigest()
         info.update({
             "excluded_addresses_file": rel_path,

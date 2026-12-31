@@ -59,8 +59,9 @@ ETL восстанавливает позиции из локальной ист
 Для `fetch` нужен `ENVIO_API_TOKEN`. Для `prices`, `verify` и `market` нужен `ETH_ARCHIVE_RPC_URL`. Переменные можно задать в `Код/.env` или в окружении. `ETH_ARCHIVE_BATCH_SIZE` по умолчанию равен 3.
 
 ```sh
-# Шаг 1. Добавить небольшой диапазон через Envio.
+# Шаг 1. Добавить небольшой диапазон через Envio (или докачать до актуальной финализированной высоты).
 uv run --locked python -m aave_sim.etl fetch --start 26371184 --end 26371264
+uv run --locked python -m aave_sim.etl sync --log-file reports/logs/daily_sync.log
 
 # Шаг 2. При наличии архивного RPC добавить цены для нового участка.
 uv run --locked python -m aave_sim.etl prices --start 26371183 --end 26371264 --step 20 \

@@ -16,6 +16,7 @@ from .archive import market_at, prices_at, verify
 from .decode import POOL_TABLES, build_reserves, decode_config, decode_pool, decode_tokens
 from .sources import CoverageGap, ETL_VERSION, PART_SIZE, START, TOKEN_INIT, TX_CONTEXT, block_scan, fetch, logs_at, sources
 from .state import KEY, account_states, balance_changes, exposures, ledger, positions_at, user_modes, value_positions, with_oracle_price
+from .sync import DEFAULT_CHUNK, FINALITY_BLOCKS, MIN_NEW_BLOCKS, sync_latest
 
 ORACLE_PRICES = DATA / "interim" / "oracle" / "oracle_prices.parquet"
 
@@ -375,6 +376,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub    = parser.add_subparsers(dest="command", required=True)
     get    = sub.add_parser("fetch")
+    sync   = sub.add_parser("sync")
     make   = sub.add_parser("build")
     prices = sub.add_parser("prices")
     check  = sub.add_parser("verify")
@@ -392,6 +394,14 @@ def main():
                       help="JSON со списком исключённых адресов эксплойтеров")
     make.add_argument("--checkpoint", type=int, action="append", default=[])
     make.add_argument("--prices", type=Path, action="append", default=[])
+    sync.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK,
+                      help=f"Размер одного чанка в блоках (по умолчанию {DEFAULT_CHUNK}, максимум {PART_SIZE})")
+    sync.add_argument("--finality-blocks", type=int, default=FINALITY_BLOCKS,
+                      help=f"Отступ от текущей высоты сети в блоках (по умолчанию {FINALITY_BLOCKS})")
+    sync.add_argument("--min-blocks", type=int, default=MIN_NEW_BLOCKS,
+                      help=f"Минимальное число новых блоков для выгрузки (по умолчанию {MIN_NEW_BLOCKS})")
+    sync.add_argument("--max-chunks", type=int, help="Максимум чанков за один запуск")
+    sync.add_argument("--log-file", type=Path, help="Путь к ротируемому лог-файлу")
     prices.add_argument("--step", type=int, required=True)
     for command in (check, market):
         command.add_argument("--dataset", type=Path, required=True)
@@ -401,12 +411,28 @@ def main():
     args = parser.parse_args()
     if args.command in ("fetch", "build", "prices") and not START <= args.start < args.end:
         parser.error(f"Нужен диапазон {START} <= start < end")
-    if args.command != "fetch" and args.out.exists():
+    if args.command not in ("fetch", "sync") and args.out.exists():
         parser.error("Путь результата уже существует. Укажи новый путь.")
     if args.command == "fetch":
         if args.end - args.start > PART_SIZE:
             parser.error(f"Одна выгрузка ограничена {PART_SIZE} блоками")
         print(asyncio.run(fetch(args.start, args.end)))
+    if args.command == "sync":
+        if not 1 <= args.chunk_size <= PART_SIZE:
+            parser.error(f"Размер чанка должен быть в [1, {PART_SIZE}]")
+        if args.finality_blocks < 1:
+            parser.error("Отступ финализации должен быть >= 1")
+        if args.min_blocks < 1:
+            parser.error("Порог min-blocks должен быть >= 1")
+        if args.max_chunks is not None and args.max_chunks < 1:
+            parser.error("max-chunks должен быть >= 1")
+        asyncio.run(sync_latest(
+            chunk_size=args.chunk_size,
+            finality_blocks=args.finality_blocks,
+            min_blocks=args.min_blocks,
+            max_chunks=args.max_chunks,
+            log_file=args.log_file,
+        ))
     if args.command == "build":
         if args.use_protocol:
             if args.validation_from is not None or args.test_from is not None:
