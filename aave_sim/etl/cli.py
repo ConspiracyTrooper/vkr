@@ -20,6 +20,14 @@ from .sync import DEFAULT_CHUNK, FINALITY_BLOCKS, MIN_NEW_BLOCKS, sync_latest
 
 ORACLE_PRICES = DATA / "interim" / "oracle" / "oracle_prices.parquet"
 
+# Известные официальные адаптеры Aave v3, вызывающие пул от имени позиции пользователя.
+KNOWN_ADAPTERS = {
+    "0xd01607c3c5ecaba394d8be377a08590149325722": "weth_gateway",          # WrappedTokenGatewayV3
+    "0xd7852e139a7097e119623de0751ae53a61efb442": "debt_switch",           # Aave: Debt Switch V3
+    "0xadc0a53095a0af87f3aa29fe0715b5c28016364e": "swap_collateral",       # Aave: Swap Collateral Adapter
+    "0x35bb522b102326ea3f1141661df4626c87000e3e": "repay_with_collateral", # Aave: Repay With Collateral V3
+}
+
 
 # При пустом списке значений декодер ABI не может вывести тип столбца.
 def type_empty_columns(frame):
@@ -86,26 +94,77 @@ def table_at(work, name):
     return pl.concat([pl.scan_parquet(file) for file in files], how="diagonal_relaxed")
 
 
+# Переатрибутируем Withdraw официальных адаптеров (WETHGateway, RepayWithCollateral, SwapCollateral)
+# на реального владельца позиции: адаптер переводит aToken на себя перед вызовом Pool.withdraw.
+def attribute_adapter_withdraws(actions):
+    adapters = list(KNOWN_ADAPTERS)
+    # В составных транзакциях (RepayWithCollateral, SwapCollateral) реальная позиция указана в парном событии.
+    paired = (
+        actions.filter(pl.col("caller").is_in(adapters) & ~pl.col("position").is_in(adapters))
+        .group_by("tx_hash", "caller")
+        .agg(
+            pl.col("position").first().alias("_paired_pos"),
+            pl.col("position").n_unique().alias("_paired_n"),
+        )
+        .filter(pl.col("_paired_n") == 1)
+        .select("tx_hash", "caller", "_paired_pos")
+    )
+    is_adapter_wd = (pl.col("event") == "Withdraw") & pl.col("position").is_in(adapters)
+    return (
+        actions.join(paired, on=["tx_hash", "caller"], how="left")
+        .with_columns(
+            pl.when(is_adapter_wd)
+            .then(pl.coalesce("_paired_pos", "tx_from", "position"))
+            .otherwise(pl.col("position"))
+            .alias("position")
+        )
+        .drop("_paired_pos")
+    )
+
+
 # Каждая строка роли ссылается на тот же log_index, исходные события и объёмы хранятся отдельно.
 def roles(actions, liq, flash, flags):
-    # Приводим разные поля адреса к общему ключу участника.
-    def participant(frame, address, role, *, voluntary=True):
+    # Приводим разные поля адреса к общему ключу участника и сохраняем контекст вызова.
+    def participant(frame, address, role, *, voluntary=True, has_caller=False):
+        user_expr    = pl.col(address).cast(pl.String)
+        caller_expr  = pl.col("caller").cast(pl.String) if has_caller else pl.lit(None, dtype=pl.String)
+        tx_from      = pl.col("tx_from").cast(pl.String)
+        via_adapter  = caller_expr.is_not_null() & (caller_expr != user_expr)
+        via_contract = tx_from.is_not_null() & (tx_from != user_expr)
+        adapter_kind = (
+            pl.when(via_adapter)
+            .then(caller_expr.replace_strict(KNOWN_ADAPTERS, default="other_adapter", return_dtype=pl.String))
+            .otherwise(pl.lit(None, dtype=pl.String))
+        )
         return frame.select(
             "block_number", "log_index", "tx_index", "tx_hash", "time", "event",
-            pl.col(address).cast(pl.String).alias("user"),
+            user_expr.alias("user"),
             (pl.col("event").replace_strict(role, return_dtype=pl.String) if isinstance(role, dict)
              else pl.lit(role)).alias("role"),
             pl.lit(voluntary).alias("voluntary"),
+            caller_expr.alias("caller"),
+            tx_from.alias("tx_from"),
+            via_adapter.alias("via_adapter"),
+            via_contract.alias("via_contract"),
+            adapter_kind.alias("adapter_kind"),
         )
 
-    liq   = liq.with_columns(pl.lit("LiquidationCall").alias("event"))
-    flash = flash.with_columns(pl.lit("FlashLoan").alias("event"))
+    adapters   = list(KNOWN_ADAPTERS)
+    actions    = attribute_adapter_withdraws(actions)
+    liq        = liq.with_columns(pl.lit("LiquidationCall").alias("event"))
+    flash      = flash.with_columns(pl.lit("FlashLoan").alias("event"))
+    flag_roles = {
+        "UserEModeSet":       "emode_user",
+        "CollateralEnabled":  "collateral_enabler",
+        "CollateralDisabled": "collateral_disabler",
+    }
+    # Технические CollateralEnabled/Disabled самих адаптеров при транзите aToken не являются решениями.
+    pos_flags  = flags.filter(pl.col("event").is_in(list(flag_roles)) & ~pl.col("position").is_in(adapters))
     return pl.concat([
-        participant(actions, "caller", {"Supply": "supplier", "Withdraw": "withdrawer",
-                                        "Borrow": "borrower", "Repay": "repayer"}),
-        participant(actions.filter(pl.col("position") != pl.col("caller")), "position", "position_owner", voluntary=False),
-        # Согласованная единица наблюдения — позиция, включая решения её управляющего.
-        participant(flags.filter(pl.col("event") == "UserEModeSet"), "position", "emode_user"),
+        # Согласованная единица наблюдения — позиция (onBehalfOf), включая вызовы через адаптеры.
+        participant(actions, "position", {"Supply": "supplier", "Withdraw": "withdrawer",
+                                          "Borrow": "borrower", "Repay": "repayer"}, has_caller=True),
+        participant(pos_flags, "position", flag_roles),
         participant(liq, "liquidator", "liquidator"),
         participant(liq, "position", "liquidated", voluntary=False),
         participant(flash, "initiator", "flash_initiator"),

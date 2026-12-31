@@ -86,7 +86,7 @@ uv run --locked python -m aave_sim.etl market --dataset data/processed/pilots/pi
 
 | Таблица | Назначение |
 |---|---|
-| `decision_events` | Один лог и роль адреса. Ключ события — блок и индекс лога. `tx_hash` объединяет атомарный пакет, `tx_index` и `log_index` задают порядок. `state_block = block_number - 1`. Флаг `is_excluded_exploit` помечает адреса из `data/external/excluded_addresses.json`. |
+| `decision_events` | Один лог и роль адреса (единица наблюдения для операций позиции — `position`/`onBehalfOf`). Ключ события — блок и индекс лога. `tx_hash` объединяет атомарный пакет, `tx_index` и `log_index` задают порядок. `state_block = block_number - 1`. Сохраняет `caller`, `tx_from`, флаги `via_adapter`, `via_contract`, категорию адаптера `adapter_kind` и `is_excluded_exploit` по `data/external/excluded_addresses.json`. |
 | `decision_states/` | Состояние на ключе `(user, state_block)`. Депозит, залог, долг, фактор здоровья, пропуски цен и параметров, отрицательные остатки и максимальный лаг цены. |
 | `exposures` | Интервалы открытой позиции на границах блоков. Длительность измеряется в секундах и разрезается на границах выборок. Чтобы получить период без действий, исключи совпадающие добровольные события нужной роли из экспозиции. |
 | `actions`, `liquidations`, `flash_loans`, `transactions` | Действия, точные суммы в сырых единицах, участников и комиссия за исполненный пакет на уровне транзакции. |

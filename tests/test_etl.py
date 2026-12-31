@@ -254,6 +254,93 @@ class ETLTests(unittest.TestCase):
             with patch("sys.argv", argv_bad), self.assertRaises(SystemExit):
                 cli.main()
 
+    # Операции через WETHGateway и RepayWithCollateral относятся к position с voluntary=True и флагами адаптера.
+    def test_roles_position_unit_and_adapters(self):
+        t0        = datetime(2025, 10, 10, 21, 0, 0)
+        weth_gw   = "0xd01607c3c5ecaba394d8be377a08590149325722"
+        repay_col = "0x35bb522b102326ea3f1141661df4626c87000e3e"
+        custom_rt = "0x9999999999999999999999999999999999999999"
+        alice     = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        bob       = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        carol     = "0xcccccccccccccccccccccccccccccccccccccccc"
+
+        actions = pl.DataFrame({
+            "block_number": [100, 100, 100, 101, 102, 102],
+            "log_index":    [1, 2, 3, 1, 1, 2],
+            "tx_index":     [0, 1, 1, 0, 0, 1],
+            "tx_hash":      ["tx1", "tx2", "tx2", "tx3", "tx4", "tx9"],
+            "time":         [t0] * 6,
+            "event":        ["Supply", "Withdraw", "Repay", "Borrow", "Withdraw", "Withdraw"],
+            "position":     [alice, repay_col, bob, carol, alice, weth_gw],
+            "caller":       [weth_gw, repay_col, repay_col, custom_rt, alice, weth_gw],
+            "tx_from":      [alice, custom_rt, custom_rt, bob, custom_rt, alice],
+        })
+        flags = pl.DataFrame({
+            "block_number": [100, 100, 103, 104],
+            "log_index":    [1, 4, 1, 1],
+            "tx_index":     [1, 1, 0, 0],
+            "tx_hash":      ["tx2", "tx2", "tx5", "tx6"],
+            "time":         [t0] * 4,
+            "event":        ["CollateralEnabled", "CollateralDisabled", "CollateralEnabled", "CollateralDisabled"],
+            "position":     [repay_col, repay_col, alice, bob],
+            "tx_from":      [custom_rt, custom_rt, alice, custom_rt],
+        })
+        liq = pl.DataFrame({
+            "block_number": [105], "log_index": [1], "tx_index": [0], "tx_hash": ["tx7"], "time": [t0],
+            "position": [bob], "liquidator": [carol], "tx_from": [carol],
+        })
+        flash = pl.DataFrame({
+            "block_number": [106], "log_index": [1], "tx_index": [0], "tx_hash": ["tx8"], "time": [t0],
+            "initiator": [carol], "target": [custom_rt], "tx_from": [carol],
+        })
+
+        result = cli.roles(actions.lazy(), liq.lazy(), flash.lazy(), flags.lazy()).collect()
+        by_tx  = {(r["tx_hash"], r["role"]): r for r in result.iter_rows(named=True)}
+
+        # WETHGateway Supply: добровольное действие alice, via_adapter=True, via_contract=False.
+        r1 = by_tx[("tx1", "supplier")]
+        self.assertEqual((r1["user"], r1["voluntary"], r1["caller"], r1["via_adapter"], r1["via_contract"], r1["adapter_kind"]),
+                         (alice, True, weth_gw, True, False, "weth_gateway"))
+
+        # RepayWithCollateral Repay + Withdraw (даже через смарт-кошелёк tx_from != bob): оба привязаны к bob.
+        r2 = by_tx[("tx2", "repayer")]
+        self.assertEqual((r2["user"], r2["voluntary"], r2["caller"], r2["via_adapter"], r2["via_contract"], r2["adapter_kind"]),
+                         (bob, True, repay_col, True, True, "repay_with_collateral"))
+        r2_wd = by_tx[("tx2", "withdrawer")]
+        self.assertEqual((r2_wd["user"], r2_wd["voluntary"], r2_wd["caller"], r2_wd["via_adapter"], r2_wd["adapter_kind"]),
+                         (bob, True, repay_col, True, "repay_with_collateral"))
+
+        # WETHGateway Withdraw переатрибутируется на tx_from (alice) с via_adapter=True.
+        r9 = by_tx[("tx9", "withdrawer")]
+        self.assertEqual((r9["user"], r9["voluntary"], r9["caller"], r9["via_adapter"], r9["via_contract"], r9["adapter_kind"]),
+                         (alice, True, weth_gw, True, False, "weth_gateway"))
+
+        # Неизвестный роутер: adapter_kind='other_adapter', via_contract=True (подписал bob).
+        r3 = by_tx[("tx3", "borrower")]
+        self.assertEqual((r3["user"], r3["voluntary"], r3["via_adapter"], r3["via_contract"], r3["adapter_kind"]),
+                         (carol, True, True, True, "other_adapter"))
+
+        # Withdraw через внешний контракт: caller==position (via_adapter=False), но tx_from!=position (via_contract=True).
+        r4 = by_tx[("tx4", "withdrawer")]
+        self.assertEqual((r4["user"], r4["voluntary"], r4["via_adapter"], r4["via_contract"], r4["adapter_kind"]),
+                         (alice, True, False, True, None))
+
+        # CollateralEnabled / CollateralDisabled: voluntary=True на позиции; технические флаги адаптера отфильтрованы.
+        self.assertEqual(by_tx[("tx5", "collateral_enabler")]["voluntary"], True)
+        self.assertEqual(by_tx[("tx6", "collateral_disabler")]["via_contract"], True)
+        self.assertNotIn(("tx2", "collateral_enabler"), by_tx)
+        self.assertNotIn(("tx2", "collateral_disabler"), by_tx)
+
+        # Ликвидации и флеш-займы сохраняют прежнюю семантику voluntary.
+        self.assertEqual((by_tx[("tx7", "liquidator")]["user"], by_tx[("tx7", "liquidator")]["voluntary"]), (carol, True))
+        self.assertEqual((by_tx[("tx7", "liquidated")]["user"], by_tx[("tx7", "liquidated")]["voluntary"]), (bob, False))
+        self.assertEqual((by_tx[("tx8", "flash_initiator")]["user"], by_tx[("tx8", "flash_initiator")]["voluntary"]), (carol, True))
+        self.assertEqual((by_tx[("tx8", "flash_receiver")]["user"], by_tx[("tx8", "flash_receiver")]["voluntary"]), (custom_rt, False))
+
+        # Адаптеры не попадают в user для обычных операций.
+        self.assertNotIn(weth_gw, result["user"].to_list())
+        self.assertNotIn(repay_col, result["user"].to_list())
+
 
 if __name__ == "__main__":
     unittest.main()
