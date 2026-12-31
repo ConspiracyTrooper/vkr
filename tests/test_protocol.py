@@ -5,9 +5,10 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from aave_sim.protocol import (EXCLUDED_ADDRESSES_PATH, HISTORY_END_BLOCK, STRESS_EPISODES,
-                               TEST_FROM_BLOCK, TEST_FROM_DATE, TRAIN_START_BLOCK,
-                               TRAIN_START_DATE, VALIDATION_FROM_BLOCK, VALIDATION_FROM_DATE,
+from aave_sim.protocol import (EXCLUDED_ADDRESSES_PATH, HISTORY_END_BLOCK, REALISM_THRESHOLDS,
+                               SIMULATION_PARAMS, STRESS_EPISODES, TEST_FROM_BLOCK, TEST_FROM_DATE,
+                               TRAIN_START_BLOCK, TRAIN_START_DATE, VALIDATION_FROM_BLOCK,
+                               VALIDATION_FROM_DATE, deficit_duration_limit, evaluate_realism,
                                load_excluded_addresses, protocol_manifest, split_for_date)
 
 
@@ -57,6 +58,48 @@ class ProtocolTests(unittest.TestCase):
             bad.write_text(json.dumps({"incidents": [{"addresses": [{"address": "0x1234"}]}]}))
             with self.assertRaisesRegex(ValueError, "Некорректный Ethereum-адрес"):
                 load_excluded_addresses(bad)
+
+    # Пороги критерия реалистичности (1.37) и параметры прогонов корректно проверяют прохождение и провал.
+    def test_realism_criteria_pass_and_fail(self):
+        self.assertLess(SIMULATION_PARAMS["deficit_util_threshold"], SIMULATION_PARAMS["critical_util_threshold"])
+        self.assertEqual(deficit_duration_limit(0.0), REALISM_THRESHOLDS["deficit_duration_abs_hours"])
+        self.assertEqual(deficit_duration_limit(12.0), 3.0)
+
+        # Полный набор метрик в пределах всех зафиксированных допусков.
+        ok = evaluate_realism({
+            "liquidation_volume_rel_err":   0.18,
+            "liquidation_peak_shift_hours": 0.5,
+            "deficit_duration_sim_hours":   11.0,
+            "deficit_duration_obs_hours":   10.0,
+            "utilization_mae":              0.03,
+            "min_liquidity_rel_err":        0.12,
+            "ks_liquidation_size":          0.11,
+            "ks_liquidation_delay":         0.14,
+            "net_flow_wape":                0.22,
+            "bad_debt_sim":                 500_000.0,
+            "bad_debt_obs":                 0.0,
+            "total_pool_debt":              1_000_000_000.0,
+            "metrics_beating_baselines":    4,
+        })
+        self.assertTrue(ok["passed"])
+        self.assertEqual(ok["failed"], [])
+
+        # Нарушение по объёму ликвидаций, плохому долгу при obs > 0 и числу метрик против бейзлайнов.
+        bad = evaluate_realism({
+            "liquidation_volume_rel_err": 0.31,
+            "bad_debt_sim":               150_000_000.0,
+            "bad_debt_obs":               100_000_000.0,
+            "metrics_beating_baselines":  2,
+        })
+        self.assertFalse(bad["passed"])
+        self.assertEqual(
+            set(bad["failed"]),
+            {"liquidation_volume_rel_err", "bad_debt_rel_err", "baselines_dominance"},
+        )
+
+        # При нулевом фактическом плохом долге без total_pool_debt проверка обязана сигнализировать об ошибке.
+        with self.assertRaisesRegex(ValueError, "total_pool_debt"):
+            evaluate_realism({"bad_debt_sim": 100.0, "bad_debt_obs": 0.0})
 
 
 if __name__ == "__main__":
